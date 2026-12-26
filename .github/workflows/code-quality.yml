@@ -31,9 +31,6 @@ jobs:
           persist-credentials: false
       - name: Trust the workspace for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # Score only what changed on top of the fork snapshot named in .github/quality-baseline.
-      # When the snapshot is an ancestor of HEAD and not of the target branch's merge base, score baseline..HEAD.
-      # Otherwise score merge-base(target branch, HEAD)..HEAD. A pull request that is the snapshot itself then scores nothing.
       - name: Pick the base to diff from
         env:
           BASE_REF: ${{ github.base_ref }}
