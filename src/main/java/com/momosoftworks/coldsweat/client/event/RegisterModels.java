@@ -119,8 +119,6 @@ public class RegisterModels
     @SubscribeEvent
     public static void overrideModels(ModelEvent.ModifyBakingResult event)
     {
-        // The event's model map is only valid (and only needed) during this event;
-        // holding it in a static would retain a dead copy of every baked model in the game
         forceCustomItemModel(event.getModels(), ModItems.SOULSPRING_LAMP.get(), ConfigSettings.ANIMATED_SOULSPRING_LAMP_MODEL);
     }
 
