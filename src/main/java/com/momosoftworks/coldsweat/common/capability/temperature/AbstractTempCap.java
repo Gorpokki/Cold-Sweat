@@ -12,25 +12,18 @@ import com.momosoftworks.coldsweat.api.util.Temperature.Trait;
 import com.momosoftworks.coldsweat.common.capability.handler.EntityTempManager;
 import com.momosoftworks.coldsweat.config.ConfigSettings;
 import com.momosoftworks.coldsweat.core.init.ModAdvancementTriggers;
-import com.momosoftworks.coldsweat.core.init.ModEffects;
 import com.momosoftworks.coldsweat.data.codec.configuration.EntityClimateData;
 import com.momosoftworks.coldsweat.util.math.CSMath;
-import com.momosoftworks.coldsweat.util.registries.ModDamageSources;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import com.momosoftworks.coldsweat.util.serialization.NBTHelper;
 import net.minecraft.core.HolderLookup;
-import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.damagesource.DamageSource;
-import net.minecraft.world.damagesource.DamageType;
-import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -215,7 +208,7 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
             // Add temp effect
             tempEffects.put(effect.type(), effect);
             // Register the effect to the event bus
-            if (effect.getSide().checkSide(isClient))
+            if (effect.getSide().checkSide(isClient) && effect.hasEventListeners())
             {   NeoForge.EVENT_BUS.register(effect);
             }
         }
@@ -248,6 +241,8 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
         double minTemp = this.modifyFromAttribute(entity, Trait.FREEZING_POINT, ConfigSettings.MIN_TEMP.get());
         double coldDampening  = this.modifyFromAttribute(entity, Trait.COLD_DAMPENING,  0);
         double heatDampening  = this.modifyFromAttribute(entity, Trait.HEAT_DAMPENING,  0);
+        double coldInsulation = this.modifyFromAttribute(entity, Trait.COLD_INSULATION, 0);
+        double heatInsulation = this.modifyFromAttribute(entity, Trait.HEAT_INSULATION, 0);
         double coldResistance = this.modifyFromAttribute(entity, Trait.COLD_RESISTANCE, 0);
         double heatResistance = this.modifyFromAttribute(entity, Trait.HEAT_RESISTANCE, 0);
 
@@ -272,22 +267,12 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
             // If it's hot or cold
             ) * worldTempSign);
 
-            // Temp is decreasing; apply cold dampening
-            if (changeBy < 0)
-            {   changeBy = (coldDampening < 0
-                            // Cold dampening is negative; increase the change by the dampening
-                            ? changeBy * (1 + Math.abs(coldDampening))
-                            // Cold dampening is positive; apply the change as a percentage of the dampening
-                            : CSMath.blend(changeBy, 0, coldDampening, 0, 1));
-            }
-            // Temp is increasing; apply heat dampening
-            else if (changeBy > 0)
-            {   changeBy = (heatDampening < 0
-                            // Heat dampening is negative; increase the change by the dampening
-                            ? changeBy * (1 + Math.abs(heatDampening))
-                            // Heat dampening is positive; apply the change as a percentage of the dampening
-                            : CSMath.blend(changeBy, 0, heatDampening, 0, 1));
-            }
+            // Apply insulation & dampening for the direction of change
+            double insulation = changeBy < 0 ? coldInsulation : heatInsulation;
+            double dampening  = changeBy < 0 ? coldDampening  : heatDampening;
+            // Each point of insulation adds the same amount of time to reach a temperature (2 points = twice as long)
+            changeBy = insulation >= 0 ? changeBy / (1 + insulation / 2) : changeBy * (1 - insulation / 2);
+            changeBy *= 1 - Math.min(dampening, 1);
             // Apply temp/attribute modifiers
             rate = this.modifyFromAttribute(entity, Trait.RATE, changeBy);
             // Apply rate multiplier if entity has climate data
@@ -316,6 +301,8 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
         this.setTrait(Trait.HEAT_RESISTANCE, heatResistance);
         this.setTrait(Trait.COLD_DAMPENING, coldDampening);
         this.setTrait(Trait.HEAT_DAMPENING, heatDampening);
+        this.setTrait(Trait.COLD_INSULATION, coldInsulation);
+        this.setTrait(Trait.HEAT_INSULATION, heatInsulation);
         this.setTrait(Trait.RATE, rate);
 
         if (syncTimer > 0)
@@ -327,8 +314,14 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
         {   this.syncValues(entity);
         }
 
-        // Deal damage to the player at a set interval if temperature is critical
-        this.tickHurting(entity);
+        // Tick temp effects
+        boolean isClient = entity.level().isClientSide;
+        for (TempEffect effect : List.copyOf(tempEffects.values()))
+        {
+            if (effect.getSide().checkSide(isClient))
+            {   effect.tick(entity);
+            }
+        }
     }
 
     protected double modifyFromAttribute(LivingEntity entity, Trait trait, double baseValue)
@@ -402,26 +395,19 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
         }
         else
         {
-            double base = CSMath.safeDouble(attribute.getBaseValue()).orElseGet(defaultSupplier);
+            double base = EntityTempManager.getAttributeOverride(attribute).orElseGet(defaultSupplier);
 
-            if (modifiers.isEmpty())
-            {   newValue = base;
+            for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_VALUE))
+            {   base += mod.amount();
             }
-            else
-            {
-                for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_VALUE))
-                {   base += mod.amount();
-                }
-                double value = base;
-                for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_MULTIPLIED_BASE))
-                {   value += base * mod.amount();
-                }
-                for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL))
-                {
-                        value *= 1.0D + mod.amount();
-                }
-                newValue = value;
+            double value = base;
+            for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_MULTIPLIED_BASE))
+            {   value += base * mod.amount();
             }
+            for (AttributeModifier mod : this.getAttributeModifiers(attribute, AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL))
+            {   value *= 1.0D + mod.amount();
+            }
+            newValue = value;
         }
         return newValue;
     }
@@ -432,49 +418,6 @@ public class AbstractTempCap implements ITemperatureCap, INBTSerializable<Compou
         Temperature.updateTemperature(entity, this, false);
         changed = false;
         syncTimer = 5;
-    }
-
-    public int getHurtInterval(LivingEntity entity)
-    {   return ConfigSettings.TEMPERATURE_HURT_INTERVAL.get();
-    }
-
-    public void tickHurting(LivingEntity entity)
-    {
-        if (EntityTempManager.isPeacefulMode(entity)) return;
-
-        double bodyTemp = this.getTrait(Temperature.Trait.BODY);
-        double heatResistance = this.getTrait(Trait.HEAT_RESISTANCE);
-        double coldResistance = this.getTrait(Trait.COLD_RESISTANCE);
-        double damage = ConfigSettings.TEMP_DAMAGE.get();
-        double rate = this.getTrait(Trait.RATE);
-        int hurtInterval = this.getHurtInterval(entity);
-
-        if (hurtInterval < 1) return;
-
-        boolean hasGrace = entity.hasEffect(ModEffects.GRACE);
-        boolean hasFireResist = entity.hasEffect(MobEffects.FIRE_RESISTANCE);
-        boolean hasIceResist = entity.hasEffect(ModEffects.ICE_RESISTANCE);
-
-        // Don't damage faster if body temp is equalizing
-        double rateFactor = CSMath.sign(bodyTemp) == CSMath.sign(rate) ? Math.abs(rate) : 0;
-        // Get damage interval based on rate of temp change
-        int rateInterval = (int) CSMath.blend(1, 4, rateFactor, 0, 0.7);
-
-        if (!hasGrace && entity.tickCount % (hurtInterval / rateInterval) == 0)
-        {
-            Registry<DamageType> damageTypes = entity.level().registryAccess().registryOrThrow(Registries.DAMAGE_TYPE);
-
-            if (bodyTemp >= 100 && !(hasFireResist && ConfigSettings.FIRE_RESISTANCE_ENABLED.get()))
-            {
-                DamageSource hot = new DamageSource(damageTypes.getHolderOrThrow(ModDamageSources.HOT));
-                entity.hurt(hot, (float) CSMath.blend(damage, 0, heatResistance, 0, 1));
-            }
-            else if (bodyTemp <= -100 && !(hasIceResist && ConfigSettings.ICE_RESISTANCE_ENABLED.get()))
-            {
-                DamageSource cold = new DamageSource(damageTypes.getHolderOrThrow(ModDamageSources.COLD));
-                entity.hurt(cold, (float) CSMath.blend(damage, 0, coldResistance, 0, 1));
-            }
-        }
     }
 
     @Override

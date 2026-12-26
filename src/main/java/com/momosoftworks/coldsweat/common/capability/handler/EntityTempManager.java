@@ -7,7 +7,7 @@ import com.momosoftworks.coldsweat.api.event.core.init.DefaultTempModifiersEvent
 import com.momosoftworks.coldsweat.api.event.vanilla.ContainerChangedEvent;
 import com.momosoftworks.coldsweat.api.event.common.temperautre.TempModifierEvent;
 import com.momosoftworks.coldsweat.api.event.core.init.GatherDefaultTempModifiersEvent;
-import com.momosoftworks.coldsweat.api.insulation.Insulation;
+import com.momosoftworks.coldsweat.api.insulation.InsulationContext;
 import com.momosoftworks.coldsweat.api.temperature.modifier.*;
 import com.momosoftworks.coldsweat.api.util.placement.Matcher;
 import com.momosoftworks.coldsweat.api.util.placement.Placement;
@@ -18,7 +18,7 @@ import com.momosoftworks.coldsweat.common.capability.SidedCapabilityCache;
 import com.momosoftworks.coldsweat.common.capability.temperature.ITemperatureCap;
 import com.momosoftworks.coldsweat.compat.CompatManager;
 import com.momosoftworks.coldsweat.config.ConfigSettings;
-import com.momosoftworks.coldsweat.config.ModUpdater;
+import com.momosoftworks.coldsweat.config.legacy.ModUpdater;
 import com.momosoftworks.coldsweat.core.event.TaskScheduler;
 import com.momosoftworks.coldsweat.core.init.*;
 import com.momosoftworks.coldsweat.data.codec.configuration.FoodData;
@@ -26,7 +26,6 @@ import com.momosoftworks.coldsweat.data.codec.configuration.InsulatorData;
 import com.momosoftworks.coldsweat.data.codec.configuration.ItemTempData.SlotType;
 import com.momosoftworks.coldsweat.data.codec.configuration.ItemTempData;
 import com.momosoftworks.coldsweat.data.codec.configuration.MountData;
-import com.momosoftworks.coldsweat.data.codec.impl.RequirementHolder;
 import com.momosoftworks.coldsweat.data.tag.ModEntityTags;
 import com.momosoftworks.coldsweat.util.entity.DummyPlayer;
 import com.momosoftworks.coldsweat.util.math.CSMath;
@@ -59,7 +58,6 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
-import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.entity.living.LivingEntityUseItemEvent;
 import net.neoforged.neoforge.event.entity.living.LivingEquipmentChangeEvent;
 import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
@@ -68,13 +66,11 @@ import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.SleepFinishedTimeEvent;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
-import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 import javax.annotation.Nullable;
 import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static com.momosoftworks.coldsweat.api.util.Temperature.Trait;
@@ -284,29 +280,29 @@ public class EntityTempManager
             });
         }
 
-        /**
-         * Transfer the player's capability when traveling from the End
-         */
         @SubscribeEvent
-        public static void carryOverPersistentAttributes(PlayerEvent.Clone event)
+        public static void keepPersistentAttributes(PlayerEvent.Clone event)
         {
             Player oldPlayer = event.getOriginal();
             Player newPlayer = event.getEntity();
 
             if (!newPlayer.level().isClientSide)
             {
-                // Get the old player's capability
-                getTemperatureCap(oldPlayer).map(ITemperatureCap::getPersistentAttributes).orElse(new HashSet<>())
-            .forEach(attr ->
-            {
-                AttributeInstance newAttr = newPlayer.getAttribute(Holder.direct(attr));
-                    AttributeInstance oldAttr = oldPlayer.getAttribute(Holder.direct(attr));
-                if (newAttr != null && oldAttr != null)
+                Collection<Attribute> persistentAttributes = getTemperatureCap(oldPlayer).map(ITemperatureCap::getPersistentAttributes).orElse(new HashSet<>());
+                for (AttributeInstance newAttr : getAllTemperatureAttributes(newPlayer))
                 {
-                    newAttr.setBaseValue(oldAttr.getBaseValue());
-                    getTemperatureCap(newPlayer).ifPresent(cap -> cap.markPersistentAttribute(attr));
+                    Attribute attr = newAttr.getAttribute().value();
+                    AttributeInstance oldAttr = oldPlayer.getAttribute(newAttr.getAttribute());
+                    if (persistentAttributes.contains(attr) && oldAttr != null)
+                    {
+                        newAttr.setBaseValue(oldAttr.getBaseValue());
+                        getTemperatureCap(newPlayer).ifPresent(cap -> cap.markPersistentAttribute(attr));
+                    }
+                    // Vanilla carries over all base values; reset non-persistent ones on death
+                    else if (event.isWasDeath())
+                    {   newAttr.setBaseValue(attr.getDefaultValue());
+                    }
                 }
-            });
             }
         }
 
@@ -375,15 +371,15 @@ public class EntityTempManager
             && !entity.level().isClientSide() && entity.tickCount % 20 == 0 && isTemperatureEnabled(entity))
             {
                 Map<ResourceLocation, Double> immunities = new HashMap<>();
-                for (Map.Entry<ItemStack, InsulatorData> entry : getInsulatorsOnEntity(entity).entrySet())
+                // Get immunities from active insulation, up to full immunity
+                for (InsulationContext context : ItemInsulationManager.getInsulationContexts(entity))
                 {
-                    InsulatorData insulator = entry.getValue();
-                    ItemStack stack = entry.getKey();
-
-                    if (insulator.test(entity, stack))
-                    {   immunities.putAll(insulator.immuneTempModifiers());
-                    }
+                    if (!context.isActive()) continue;
+                    context.insulation().getType().ifPresent(type ->
+                    {   type.getModifierImmunities(context.getSources(), context.insulation().getAmount()).forEach((modifier, immunity) -> immunities.merge(modifier, immunity, Double::sum));
+                    });
                 }
+                immunities.replaceAll((modifier, immunity) -> CSMath.clamp(immunity, 0, 1));
 
                 if (entity instanceof Player player)
                 {
@@ -471,17 +467,9 @@ public class EntityTempManager
 
                 if (player.isFreezing() && player.getTicksFrozen() > 0)
                 {
-                    AtomicReference<Double> insulation = new AtomicReference<>((double) 0);
                     boolean hasIcePotion = player.hasEffect(ModEffects.ICE_RESISTANCE) && ConfigSettings.ICE_RESISTANCE_ENABLED.get();
 
-                    if (!hasIcePotion)
-                    {
-                        Temperature.getModifier(player, Trait.RATE, ArmorInsulationTempModifier.class).ifPresent(insulModifier ->
-                        {   insulation.updateAndGet(v -> (v + insulModifier.getNBT().getDouble("Hot") + insulModifier.getNBT().getDouble("Cold")));
-                        });
-                    }
-
-                    if (!(hasIcePotion || insulation.get() > 0) && (player.tickCount % Math.max(1, 37 - insulation.get())) == 0)
+                    if (!hasIcePotion && player.tickCount % 37 == 0)
                     {   player.setTicksFrozen(player.getTicksFrozen() - 1);
                     }
                 }
@@ -521,33 +509,6 @@ public class EntityTempManager
         {
             if (event.getContainer() instanceof InventoryMenu inventory)
             {   updateInventoryTempAttributes(event.getOldStack(), event.getNewStack(), getOwner(inventory));
-            }
-        }
-
-        @SubscribeEvent
-        public static void tickInsulationAttributeChanges(EntityTickEvent.Pre event)
-        {
-            Entity entity = event.getEntity();
-            if (entity instanceof LivingEntity living && entity.tickCount % 20 == 0)
-            {
-                for (ItemStack armor : living.getArmorSlots())
-                {
-                    if (!armor.isEmpty())
-                    {   updateInsulationAttributeModifiers(living, armor, armor, Insulation.Slot.ARMOR);
-                    }
-                }
-            }
-        }
-
-        @SubscribeEvent
-        public static void updateInsulationAttributesOnEquipmentChange(LivingEquipmentChangeEvent event)
-        {
-            updateInsulationAttributeModifiers(event.getEntity(), event.getFrom(), event.getTo(), Insulation.Slot.ARMOR);
-            for (ItemStack armor : event.getEntity().getArmorSlots())
-            {
-                if (!armor.isEmpty())
-                {   updateInsulationAttributeModifiers(event.getEntity(), armor, armor, Insulation.Slot.ARMOR);
-                }
             }
         }
 
@@ -692,15 +653,24 @@ public class EntityTempManager
                         // Set duration & tick rate
                         foodModifier.expires(duration).tickRate(duration);
                         // Add the TempModifier
-                        Placement placement = Placement.LAST.limitDuplicates(Matcher.EQUALS, foodData.stackLimit(item, player))
-                                              .orElse(Placement.of(Mode.REPLACE, Order.FIRST, foodModifier::equals));
-                        Temperature.addModifier(player, foodModifier, modTrait, placement);
+                        int stackLimit = foodData.stackLimit(item, player);
+                        addFoodModifier(player, foodModifier, modTrait, stackLimit);
                         foodData.modifiers().forEach((trait, modifiers) ->
-                        {   modifiers.forEach(modifier -> Temperature.addModifier(player, modifier.get(), trait, placement));
+                        {   modifiers.forEach(modifier -> addFoodModifier(player, modifier.get(), trait, stackLimit));
                         });
                     }
                 }
             }
+        }
+
+        /**
+         * Adds the modifier, or refreshes the oldest matching one if the stack limit is reached
+         */
+        private static void addFoodModifier(Player player, TempModifier modifier, Trait trait, int stackLimit)
+        {
+            Placement placement = Placement.LAST.limitDuplicates(Matcher.EQUALS, stackLimit)
+                                  .orElse(Placement.of(Mode.REPLACE, Order.FIRST, modifier::equals));
+            Temperature.addModifier(player, modifier, trait, placement);
         }
     }
 
@@ -746,16 +716,6 @@ public class EntityTempManager
         }
         catch (IllegalAccessException e)
         {   return null;
-        }
-    }
-
-    public static void updateInsulationAttributeModifiers(LivingEntity entity, ItemStack from, ItemStack to, Insulation.Slot slot)
-    {
-        for (InsulatorData insulatorData : ItemInsulationManager.getInsulatorsForStack(from, slot))
-        {   entity.getAttributes().removeAttributeModifiers(insulatorData.attributes().getMap());
-        }
-        for (InsulatorData insulatorData : RequirementHolder.filterValid(ItemInsulationManager.getInsulatorsForStack(to, slot), entity))
-        {   entity.getAttributes().addTransientAttributeModifiers(insulatorData.attributes().getMap());
         }
     }
 
@@ -905,9 +865,19 @@ public class EntityTempManager
             case COLD_RESISTANCE -> entity.getAttribute(ModAttributes.COLD_RESISTANCE);
             case HEAT_DAMPENING  -> entity.getAttribute(ModAttributes.HEAT_DAMPENING);
             case COLD_DAMPENING  -> entity.getAttribute(ModAttributes.COLD_DAMPENING);
+            case HEAT_INSULATION -> entity.getAttribute(ModAttributes.HEAT_INSULATION);
+            case COLD_INSULATION -> entity.getAttribute(ModAttributes.COLD_INSULATION);
 
             default -> throw ColdSweat.LOGGER.throwing(new IllegalArgumentException("\"" + trait + "\" is not a valid trait!"));
         };
+    }
+
+    /**
+     * @return the attribute's base value, or empty if it is unset (0).<br>
+     * NaN is also treated as unset, as it was the default value in older versions.
+     */
+    public static Optional<Double> getAttributeOverride(AttributeInstance attribute)
+    {   return CSMath.safeDouble(attribute.getBaseValue()).filter(value -> value != 0);
     }
 
     public static Trait getTraitForAttribute(Holder<Attribute> attribute)
@@ -921,6 +891,8 @@ public class EntityTempManager
         if (attribute.is(ModAttributes.COLD_RESISTANCE))       return Trait.COLD_RESISTANCE;
         if (attribute.is(ModAttributes.HEAT_DAMPENING))        return Trait.HEAT_DAMPENING;
         if (attribute.is(ModAttributes.COLD_DAMPENING))        return Trait.COLD_DAMPENING;
+        if (attribute.is(ModAttributes.HEAT_INSULATION))       return Trait.HEAT_INSULATION;
+        if (attribute.is(ModAttributes.COLD_INSULATION))       return Trait.COLD_INSULATION;
 
         throw ColdSweat.LOGGER.throwing(new IllegalArgumentException("\"" + attribute.getKey() + "\" is not a valid temperature attribute!"));
     }
@@ -955,7 +927,9 @@ public class EntityTempManager
         if (!trait.isForAttributes())
         {   throw ColdSweat.LOGGER.throwing(new IllegalArgumentException("\"" + trait + "\" is not a valid trait!"));
         }
-        return new AttributeModifier(ResourceLocation.fromNamespaceAndPath(ColdSweat.MOD_ID, trait.getSerializedName() + "_modifier"), value, operation);
+        // Modifiers with the same ID can't be on the same attribute
+        String name = trait.getSerializedName() + "_modifier/" + UUID.randomUUID();
+        return new AttributeModifier(ResourceLocation.fromNamespaceAndPath(ColdSweat.MOD_ID, name), value, operation);
     }
 
     public static boolean isTemperatureAttribute(Holder<Attribute> attribute)

@@ -11,22 +11,27 @@ import com.momosoftworks.coldsweat.api.insulation.slot.ScalingFormula;
 import com.momosoftworks.coldsweat.api.util.Temperature;
 import com.momosoftworks.coldsweat.common.entity.data.Preference;
 import com.momosoftworks.coldsweat.compat.CompatManager;
+import com.momosoftworks.coldsweat.config.enums.GraceMode;
 import com.momosoftworks.coldsweat.config.enums.InsulationVisibility;
 import com.momosoftworks.coldsweat.config.enums.WaterEffectSetting;
 import com.momosoftworks.coldsweat.config.spec.*;
-import com.momosoftworks.coldsweat.core.init.ModEntities;
 import com.momosoftworks.coldsweat.data.ModRegistries;
+import com.momosoftworks.coldsweat.data.RegistryHolder;
 import com.momosoftworks.coldsweat.data.codec.configuration.*;
-import com.momosoftworks.coldsweat.data.codec.requirement.EntityRequirement;
-import com.momosoftworks.coldsweat.data.codec.requirement.ItemRequirement;
+import com.momosoftworks.coldsweat.data.codec.impl.ConfigData;
 import com.momosoftworks.coldsweat.data.codec.util.ExtraCodecs;
+import com.momosoftworks.coldsweat.data.codec.util.TomlCodec;
 import com.momosoftworks.coldsweat.data.codec.util.IntegerBounds;
+import com.momosoftworks.coldsweat.data.tag.ModBlockTags;
+import com.momosoftworks.coldsweat.data.tag.ModDimensionTags;
+import com.momosoftworks.coldsweat.data.tag.ModEffectTags;
+import com.momosoftworks.coldsweat.data.tag.ModItemTags;
 import com.momosoftworks.coldsweat.util.math.RegistryMultiMap;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import com.momosoftworks.coldsweat.util.serialization.DynamicHolder;
-import com.momosoftworks.coldsweat.util.serialization.ListBuilder;
 import com.momosoftworks.coldsweat.util.serialization.RegistryHelper;
 import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -34,6 +39,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
 import net.minecraft.util.StringRepresentable;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.EntityType;
@@ -52,7 +58,9 @@ import java.io.*;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static com.momosoftworks.coldsweat.util.serialization.DynamicHolder.SyncType;
@@ -64,6 +72,8 @@ import static com.momosoftworks.coldsweat.util.serialization.DynamicHolder.SyncT
 public class ConfigSettings
 {
     public static final BiMap<ResourceLocation, DynamicHolder<?>> CONFIG_SETTINGS = HashBiMap.create();
+    // Settings that are filled from a registry's entries
+    public static final Map<DynamicHolder<?>, RegistryHolder<?>> REGISTRY_SETTINGS = new HashMap<>();
     public static final BiMap<ResourceLocation, DynamicHolder<?>> CLIENT_SETTINGS = HashBiMap.create();
 
     public static Difficulty DEFAULT_DIFFICULTY = Difficulty.NORMAL;
@@ -80,7 +90,8 @@ public class ConfigSettings
     public static final DynamicHolder<Boolean> USE_PEACEFUL_MODE;
     public static final DynamicHolder<Boolean> REQUIRE_THERMOMETER;
     public static final DynamicHolder<Integer> GRACE_LENGTH;
-    public static final DynamicHolder<Boolean> GRACE_ENABLED;
+    public static final DynamicHolder<GraceMode> GRACE_SETTING;
+    public static final DynamicHolder<Boolean> SHOW_GRACE;
 
     // Other Difficulty Settings
     public static final DynamicHolder<Double> HEARTS_FREEZING_PERCENTAGE;
@@ -90,6 +101,8 @@ public class ConfigSettings
     public static final DynamicHolder<Double> HEATSTROKE_FOG_DISTANCE;
 
     // World Settings
+    public static final DynamicHolder<Integer> HOTTEST_TIME;
+    public static final DynamicHolder<Integer> COLDEST_TIME;
     public static final DynamicHolder<Map<Holder<Biome>, BiomeTempData>> BIOME_TEMPS;
     public static final DynamicHolder<Map<Holder<Biome>, BiomeTempData>> BIOME_OFFSETS;
     public static final DynamicHolder<Map<Holder<DimensionType>, DimensionTempData>> DIMENSION_TEMPS;
@@ -142,6 +155,7 @@ public class ConfigSettings
     public static final DynamicHolder<Boolean> USE_CUSTOM_ICE_DROPS;
 
     // Item settings
+    public static final DynamicHolder<Map<ResourceLocation, InsulationTypeData>> INSULATION_TYPES;
     public static final DynamicHolder<Multimap<Item, InsulatorData>> INSULATION_ITEMS;
     public static final DynamicHolder<Multimap<Item, InsulatorData>> INSULATING_ARMORS;
     public static final DynamicHolder<Multimap<Item, InsulatorData>> INSULATING_CURIOS;
@@ -186,7 +200,6 @@ public class ConfigSettings
     public static final DynamicHolder<Boolean> ADVANCED_ENTITY_TEMPERATURE;
 
     // Misc Settings
-    public static final DynamicHolder<Double> INSULATION_STRENGTH;
     public static final DynamicHolder<List<ResourceLocation>> DISABLED_MODIFIERS;
     public static final DynamicHolder<Double> MODIFIER_TICK_RATE;
     public static final DynamicHolder<Double> DRYOFF_SPEED;
@@ -310,9 +323,14 @@ public class ConfigSettings
         (length) -> MainSettingsConfig.GRACE_PERIOD_LENGTH.set(length),
         SyncType.BOTH_WAYS);
 
-        GRACE_ENABLED = addSyncedSetting(ColdSweat.createKey("grace_enabled"), () -> true, holder -> holder.set(MainSettingsConfig.ENABLE_GRACE_PERIOD.get()),
+        GRACE_SETTING = addSyncedSetting(ColdSweat.createKey("grace_setting"), () -> GraceMode.JOIN_OR_RESPAWN, holder -> holder.set(GraceMode.byName(MainSettingsConfig.GRACE_PERIOD_MODE.get())),
+        GraceMode.CODEC,
+        (setting) -> MainSettingsConfig.GRACE_PERIOD_MODE.set(setting.getSerializedName()),
+        SyncType.BOTH_WAYS);
+
+        SHOW_GRACE = addSyncedSetting(ColdSweat.createKey("show_grace"), () -> true, holder -> holder.set(MainSettingsConfig.SHOW_GRACE_EFFECT.get()),
         Codec.BOOL,
-        (enabled) -> MainSettingsConfig.ENABLE_GRACE_PERIOD.set(enabled),
+        (show) -> MainSettingsConfig.SHOW_GRACE_EFFECT.set(show),
         SyncType.BOTH_WAYS);
 
 
@@ -341,218 +359,130 @@ public class ConfigSettings
         (distance) -> MainSettingsConfig.HEATSTROKE_FOG.set(distance),
         SyncType.BOTH_WAYS);
 
-        BIOME_TEMPS = addSyncedSettingWithRegistries(ColdSweat.createKey("biome_temps"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<Biome>, BiomeTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.BIOME_TEMPERATURES.get(), registryAccess, Registries.BIOME,
-                                                                                    toml -> BiomeTempData.fromToml(toml, false, registryAccess),
-                                                                                    data -> data.biomes());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.BIOME_TEMP_DATA);
 
-            holder.get(registryAccess).putAll(dataMap);
-        },
-        ExtraCodecs.registryMapCodec(Registries.BIOME, BiomeTempData.CODEC),
-        (saver, registryAccess) -> {},
-        SyncType.ONE_WAY);
+        HOTTEST_TIME = addSyncedSetting(ColdSweat.createKey("hottest_time"), () -> 6000, holder -> holder.set(WorldSettingsConfig.HOTTEST_TIME.get()),
+        Codec.INT,
+        (time) -> WorldSettingsConfig.HOTTEST_TIME.set(time),
+        SyncType.BOTH_WAYS);
 
-        BIOME_OFFSETS = addSyncedSettingWithRegistries(ColdSweat.createKey("biome_offsets"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<Biome>, BiomeTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.BIOME_TEMP_OFFSETS.get(), registryAccess, Registries.BIOME,
-                                                                                    toml -> BiomeTempData.fromToml(toml, true, registryAccess),
-                                                                                    data -> data.biomes());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.BIOME_TEMP_DATA);
+        COLDEST_TIME = addSyncedSetting(ColdSweat.createKey("coldest_time"), () -> 18000, holder -> holder.set(WorldSettingsConfig.COLDEST_TIME.get()),
+        Codec.INT,
+        (time) -> WorldSettingsConfig.COLDEST_TIME.set(time),
+        SyncType.BOTH_WAYS);
 
-            holder.get(registryAccess).putAll(dataMap);
-        },
-        ExtraCodecs.registryMapCodec(Registries.BIOME, BiomeTempData.CODEC),
-        (saver, registryAccess) -> {},
-        SyncType.ONE_WAY);
+        BIOME_TEMPS = addRegistryMap(ColdSweat.createKey("biome_temps"), ModRegistries.BIOME_TEMP_DATA, data -> !data.isOffset(),
+                                     (data, registryAccess) -> RegistryHelper.getHolders(Registries.BIOME, data.biomes(), registryAccess),
+                                     ExtraCodecs.registryMapCodec(Registries.BIOME, BiomeTempData.CODEC));
 
-        DIMENSION_TEMPS = addSyncedSettingWithRegistries(ColdSweat.createKey("dimension_temps"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<DimensionType>, DimensionTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.DIMENSION_TEMPERATURES.get(), registryAccess, Registries.DIMENSION_TYPE,
-                                                                                                toml -> DimensionTempData.fromToml(toml, false, registryAccess),
-                                                                                                data -> data.dimensions());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.DIMENSION_TEMP_DATA);
+        BIOME_OFFSETS = addRegistryMap(ColdSweat.createKey("biome_offsets"), ModRegistries.BIOME_TEMP_DATA, BiomeTempData::isOffset,
+                                       (data, registryAccess) -> RegistryHelper.getHolders(Registries.BIOME, data.biomes(), registryAccess),
+                                       ExtraCodecs.registryMapCodec(Registries.BIOME, BiomeTempData.CODEC));
 
-            holder.get(registryAccess).putAll(dataMap);
-        },
-        ExtraCodecs.registryMapCodec(Registries.DIMENSION_TYPE, DimensionTempData.CODEC),
-        (saver, registryAccess) -> {},
-        SyncType.ONE_WAY);
+        DIMENSION_TEMPS = addRegistryMap(ColdSweat.createKey("dimension_temps"), ModRegistries.DIMENSION_TEMP_DATA, data -> !data.isOffset(),
+                                         (data, registryAccess) -> RegistryHelper.getHolders(Registries.DIMENSION_TYPE, data.dimensions(), registryAccess),
+                                         ExtraCodecs.registryMapCodec(Registries.DIMENSION_TYPE, DimensionTempData.CODEC));
 
-        DIMENSION_OFFSETS = addSyncedSettingWithRegistries(ColdSweat.createKey("dimension_offsets"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<DimensionType>, DimensionTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.DIMENSION_TEMP_OFFSETS.get(), registryAccess, Registries.DIMENSION_TYPE,
-                                                                                                toml -> DimensionTempData.fromToml(toml, true, registryAccess),
-                                                                                                data -> data.dimensions());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.DIMENSION_TEMP_DATA);
+        DIMENSION_OFFSETS = addRegistryMap(ColdSweat.createKey("dimension_offsets"), ModRegistries.DIMENSION_TEMP_DATA, DimensionTempData::isOffset,
+                                           (data, registryAccess) -> RegistryHelper.getHolders(Registries.DIMENSION_TYPE, data.dimensions(), registryAccess),
+                                           ExtraCodecs.registryMapCodec(Registries.DIMENSION_TYPE, DimensionTempData.CODEC));
 
-            holder.get(registryAccess).putAll(dataMap);
-        },
-        ExtraCodecs.registryMapCodec(Registries.DIMENSION_TYPE, DimensionTempData.CODEC),
-        (saver, registryAccess) -> {},
-        SyncType.ONE_WAY);
+        STRUCTURE_TEMPS = addRegistryMap(ColdSweat.createKey("structure_temperatures"), ModRegistries.STRUCTURE_TEMP_DATA, data -> !data.isOffset(),
+                                         (data, registryAccess) -> RegistryHelper.getHolders(Registries.STRUCTURE, data.structures(), registryAccess),
+                                         null);
 
-        STRUCTURE_TEMPS = addSettingWithRegistries(ColdSweat.createKey("structure_temperatures"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<Structure>, StructureTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.STRUCTURE_TEMPERATURES.get(), registryAccess, Registries.STRUCTURE,
-                                                                                            toml -> StructureTempData.fromToml(toml, false, registryAccess),
-                                                                                            data -> data.structures());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.STRUCTURE_TEMP_DATA);
-
-            holder.get(registryAccess).putAll(dataMap);
-        });
-
-        STRUCTURE_OFFSETS = addSettingWithRegistries(ColdSweat.createKey("structure_offsets"), HashMap::new, (holder, registryAccess) ->
-        {
-            Map<Holder<Structure>, StructureTempData> dataMap = ConfigHelper.getRegistryMap(WorldSettingsConfig.STRUCTURE_TEMP_OFFSETS.get(), registryAccess, Registries.STRUCTURE,
-                                                                                            toml -> StructureTempData.fromToml(toml, true, registryAccess),
-                                                                                            data -> data.structures());
-            ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.STRUCTURE_TEMP_DATA);
-
-            holder.get(registryAccess).putAll(dataMap);
-        });
+        STRUCTURE_OFFSETS = addRegistryMap(ColdSweat.createKey("structure_offsets"), ModRegistries.STRUCTURE_TEMP_DATA, StructureTempData::isOffset,
+                                           (data, registryAccess) -> RegistryHelper.getHolders(Registries.STRUCTURE, data.structures(), registryAccess),
+                                           null);
 
         SHADE_TEMP_OFFSET = addSetting(ColdSweat.createKey("overcast_temp_offset"), () -> 0.35, holder ->
         {
-            List<?> setting = WorldSettingsConfig.SHADE_TEMP_OFFSET.get();
-            double temperature = ((Number) setting.get(0)).doubleValue();
-            Temperature.Units units = setting.size() > 1
-                                      ? Temperature.Units.fromID((String) setting.get(1))
-                                      : Temperature.Units.MC;
-            holder.set(Temperature.convert(temperature, units, Temperature.Units.MC, false));
+            Codec<Double> codec = TomlCodec.create(instance -> instance.group(
+                    TomlCodec.element(ExtraCodecs.DOUBLE, "offset").forGetter(offset -> offset),
+                    TomlCodec.optionalElement(Temperature.Units.CODEC, "units", Temperature.Units.MC).forGetter(offset -> Temperature.Units.MC)
+            ).apply(instance, (offset, units) -> Temperature.convert(offset, units, Temperature.Units.MC, false)));
+            ConfigHelper.loadToml(WorldSettingsConfig.SHADE_TEMP_OFFSET, codec, holder);
         });
 
-        SUMMER_TEMPS = addSetting(ColdSweat.createKey("summer_temps"), SeasonalTempData::new, holder -> holder.set(!CompatManager.getSeasonsMods().isEmpty() ? SeasonalTempData.fromToml(WorldSettingsConfig.getSummerTemps()) : new SeasonalTempData()));
-        AUTUMN_TEMPS = addSetting(ColdSweat.createKey("autumn_temps"), SeasonalTempData::new, holder -> holder.set(!CompatManager.getSeasonsMods().isEmpty() ? SeasonalTempData.fromToml(WorldSettingsConfig.getAutumnTemps()) : new SeasonalTempData()));
-        WINTER_TEMPS = addSetting(ColdSweat.createKey("winter_temps"), SeasonalTempData::new, holder -> holder.set(!CompatManager.getSeasonsMods().isEmpty() ? SeasonalTempData.fromToml(WorldSettingsConfig.getWinterTemps()) : new SeasonalTempData()));
-        SPRING_TEMPS = addSetting(ColdSweat.createKey("spring_temps"), SeasonalTempData::new, holder -> holder.set(!CompatManager.getSeasonsMods().isEmpty() ? SeasonalTempData.fromToml(WorldSettingsConfig.getSpringTemps()) : new SeasonalTempData()));
-
-        DEPTH_REGIONS = addSetting(ColdSweat.createKey("depth_regions"), RegistryMultiMap::new, holder -> {});
-
-        TriConsumer<FuelData.FuelType, CSConfigSpec.ConfigValue<List<? extends List<?>>>, DynamicHolder<Multimap<Item, FuelData>>> fuelAdder =
-        (fuelType, config, holder) ->
-        {
-            Multimap<Item, FuelData> dataMap = ConfigHelper.parseTomlRegistry(config, list -> FuelData.fromToml(list, fuelType),
-                                                                              data -> data.item().flatten(ItemRequirement::items),
-                                                                              BuiltInRegistries.ITEM, ModRegistries.FUEL_DATA);
-            holder.get().putAll(dataMap);
+        BiConsumer<CSConfigSpec.ConfigValue<List<?>>, DynamicHolder<SeasonalTempData>> seasonLoader = (config, holder) ->
+        {   if (!CompatManager.getSeasonsMods().isEmpty()) ConfigHelper.loadToml(config, SeasonalTempData.TOML_CODEC, holder);
         };
-        BOILER_FUEL = addSetting(ColdSweat.createKey("boiler_fuel_items"), RegistryMultiMap::new, holder -> fuelAdder.accept(FuelData.FuelType.BOILER, ItemSettingsConfig.BOILER_FUELS, holder));
-        ICEBOX_FUEL = addSetting(ColdSweat.createKey("icebox_fuel_items"), RegistryMultiMap::new, holder -> fuelAdder.accept(FuelData.FuelType.ICEBOX, ItemSettingsConfig.ICEBOX_FUELS, holder));
-        HEARTH_FUEL = addSetting(ColdSweat.createKey("hearth_fuel_items"), RegistryMultiMap::new, holder -> fuelAdder.accept(FuelData.FuelType.HEARTH, ItemSettingsConfig.HEARTH_FUELS, holder));
+        SUMMER_TEMPS = addSetting(ColdSweat.createKey("summer_temps"), SeasonalTempData::new, holder -> seasonLoader.accept(WorldSettingsConfig.SUMMER_TEMPERATURES, holder));
+        AUTUMN_TEMPS = addSetting(ColdSweat.createKey("autumn_temps"), SeasonalTempData::new, holder -> seasonLoader.accept(WorldSettingsConfig.AUTUMN_TEMPERATURES, holder));
+        WINTER_TEMPS = addSetting(ColdSweat.createKey("winter_temps"), SeasonalTempData::new, holder -> seasonLoader.accept(WorldSettingsConfig.WINTER_TEMPERATURES, holder));
+        SPRING_TEMPS = addSetting(ColdSweat.createKey("spring_temps"), SeasonalTempData::new, holder -> seasonLoader.accept(WorldSettingsConfig.SPRING_TEMPERATURES, holder));
 
-        SOULSPRING_LAMP_FUEL = addSyncedSetting(ColdSweat.createKey("lamp_fuel_items"), RegistryMultiMap::new, holder -> fuelAdder.accept(FuelData.FuelType.SOUL_LAMP, ItemSettingsConfig.SOULSPRING_LAMP_FUELS, holder),
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, FuelData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        DEPTH_REGIONS = addRegistryMultimap(ColdSweat.createKey("depth_regions"), ModRegistries.DEPTH_TEMP_DATA, data -> true,
+                                            (data, registryAccess) -> RegistryHelper.getHolders(Registries.DIMENSION_TYPE, data.dimensions(), registryAccess).stream().map(Holder::value).toList(),
+                                            null, false);
+
+        BOILER_FUEL = addRegistryMultimap(ColdSweat.createKey("boiler_fuel_items"), ModRegistries.FUEL_DATA, data -> data.fuelType() == FuelData.FuelType.BOILER,
+                                          (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                          null, false);
+        ICEBOX_FUEL = addRegistryMultimap(ColdSweat.createKey("icebox_fuel_items"), ModRegistries.FUEL_DATA, data -> data.fuelType() == FuelData.FuelType.ICEBOX,
+                                          (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                          null, false);
+        HEARTH_FUEL = addRegistryMultimap(ColdSweat.createKey("hearth_fuel_items"), ModRegistries.FUEL_DATA, data -> data.fuelType() == FuelData.FuelType.HEARTH,
+                                          (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                          null, false);
+
+        SOULSPRING_LAMP_FUEL = addRegistryMultimap(ColdSweat.createKey("lamp_fuel_items"), ModRegistries.FUEL_DATA, data -> data.fuelType() == FuelData.FuelType.SOUL_LAMP,
+                                                   (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                   ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, FuelData.CODEC), false);
 
         HEARTH_POTIONS_ENABLED = addSetting(ColdSweat.createKey("hearth_potions_enabled"), () -> true, holder -> holder.set(ItemSettingsConfig.ALLOW_POTIONS_IN_HEARTH.get()));
-        HEARTH_POTION_BLACKLIST = addSettingWithRegistries(ColdSweat.createKey("hearth_potion_blacklist"), ArrayList::new, (holder, registryAccess) ->
+        HEARTH_POTION_BLACKLIST = addSetting(ColdSweat.createKey("hearth_potion_blacklist"), ArrayList::new, holder ->
         {
-            List<Holder<MobEffect>> effects = ItemSettingsConfig.HEARTH_POTION_BLACKLIST.get()
-                                        .stream()
-                                        .map(entry -> registryAccess.registryOrThrow(Registries.MOB_EFFECT).getHolder(ResourceLocation.parse(entry)).orElse(null))
-                                        .filter(Objects::nonNull)
-                                        .collect(ArrayList::new, List::add, List::addAll);
-            holder.get(registryAccess).addAll(effects);
+            holder.get().addAll(ItemSettingsConfig.HEARTH_POTION_BLACKLIST.get().stream().flatMap(entry -> BuiltInRegistries.MOB_EFFECT.getHolder(ResourceLocation.parse(entry)).stream()).toList());
+            holder.get().addAll(getTagged(BuiltInRegistries.MOB_EFFECT, ModEffectTags.HEARTH_BLACKLISTED, "hearth potion blacklist").stream().map(BuiltInRegistries.MOB_EFFECT::wrapAsHolder).toList());
         });
 
-        TriConsumer<CSConfigSpec.ConfigValue<List<? extends List<?>>>, DynamicHolder<Multimap<Item, InsulatorData>>, Insulation.Slot> insulatorAdder =
-        (config, holder, slot) ->
-        {
-            Multimap<Item, InsulatorData> dataMap = ConfigHelper.parseTomlRegistry(config, list -> InsulatorData.fromToml(list, slot),
-                                                                                   data -> data.item().flatten(ItemRequirement::items),
-                                                                                   BuiltInRegistries.ITEM, ModRegistries.INSULATOR_DATA);
-            holder.get().putAll(dataMap);
-        };
-        INSULATION_ITEMS = addSyncedSetting(ColdSweat.createKey("insulation_items"), RegistryMultiMap::new, holder -> insulatorAdder.accept(ItemSettingsConfig.INSULATION_ITEMS, holder, Insulation.Slot.ITEM),
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC),
+        INSULATION_TYPES = addSyncedSetting(ColdSweat.createKey("insulation_types"), HashMap::new, holder -> {},
+        Codec.unboundedMap(ResourceLocation.CODEC, InsulationTypeData.CODEC),
         (saver) -> {},
         SyncType.ONE_WAY);
 
-        INSULATING_ARMORS = addSyncedSetting(ColdSweat.createKey("insulating_armors"), RegistryMultiMap::new, holder -> insulatorAdder.accept(ItemSettingsConfig.INSULATING_ARMOR, holder, Insulation.Slot.ARMOR),
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        INSULATION_ITEMS = addRegistryMultimap(ColdSweat.createKey("insulation_items"), ModRegistries.INSULATOR_DATA, data -> data.slot() == Insulation.Slot.ITEM,
+                                               (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                               ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC), false);
 
-        INSULATING_CURIOS = addSyncedSetting(ColdSweat.createKey("insulating_curios"), RegistryMultiMap::new, holder ->
-        {
-            if (CompatManager.isCuriosLoaded())
-            {   insulatorAdder.accept(ItemSettingsConfig.INSULATING_CURIOS, holder, Insulation.Slot.CURIO);
-            }
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        INSULATING_ARMORS = addRegistryMultimap(ColdSweat.createKey("insulating_armors"), ModRegistries.INSULATOR_DATA, data -> data.slot() == Insulation.Slot.ARMOR,
+                                                (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC), false);
 
-        INSULATION_SLOTS = addSyncedSetting(ColdSweat.createKey("insulation_slots"), () -> new ScalingFormula.Static(0, 0, 0, 0), holder ->
-        {
-            List<?> list = ItemSettingsConfig.INSULATION_SLOTS.get();
-            // Handle legacy insulation notation
-            if (list.size() == 4 && list.stream().allMatch(el -> el instanceof Integer))
-            {   list = List.of("static", list.get(0), list.get(1), list.get(2), list.get(3));
-            }
-            String mode = ((String) list.get(0));
+        INSULATING_CURIOS = addRegistryMultimap(ColdSweat.createKey("insulating_curios"), ModRegistries.INSULATOR_DATA, data -> data.slot() == Insulation.Slot.CURIO && CompatManager.isCuriosLoaded(),
+                                                (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, InsulatorData.CODEC), false);
 
-            ScalingFormula.Type scalingType = ScalingFormula.Type.byName(mode);
-            List<? extends Number> values = list.subList(1, list.size()).stream().map(o -> (Number) o).toList();
-
-            holder.set(scalingType == ScalingFormula.Type.STATIC
-                                      ? new ScalingFormula.Static(values.get(0).intValue(),
-                                                                  values.get(1).intValue(),
-                                                                  values.get(2).intValue(),
-                                                                  values.get(3).intValue())
-                                      : new ScalingFormula.Dynamic(scalingType,
-                                                                   values.get(0).doubleValue(),
-                                                                   values.size() > 2 ? values.get(2).doubleValue() : Double.POSITIVE_INFINITY));
-        },
+        INSULATION_SLOTS = addSyncedSetting(ColdSweat.createKey("insulation_slots"), () -> new ScalingFormula.Static(0, 0, 0, 0),
+        holder -> ConfigHelper.loadToml(ItemSettingsConfig.INSULATION_SLOTS, ScalingFormula.tomlCodec(), holder),
         ScalingFormula.getCodec(),
-        (saver) ->
-        {
-            List<?> list = ListBuilder.begin(saver.getType().getSerializedName())
-                                      .addAll(saver.getValues())
-                                      .build();
-            ItemSettingsConfig.INSULATION_SLOTS.set(list);
-        },
+        (saver) -> ConfigHelper.saveToml(ItemSettingsConfig.INSULATION_SLOTS, ScalingFormula.tomlCodec(), saver),
         SyncType.BOTH_WAYS);
 
-        INSULATION_SLOT_OVERRIDES = addSyncedSetting(ColdSweat.createKey("insulation_slot_overrides"), RegistryMultiMap::new, holder ->
+        INSULATION_SLOT_OVERRIDES = addRegistryMultimap(ColdSweat.createKey("insulation_slot_overrides"), ModRegistries.INSULATION_SLOTS_DATA, data -> true,
+                                                        (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, ItemInsulationSlotsData.CODEC), false);
+
+        INSULATION_BLACKLIST = addSetting(ColdSweat.createKey("insulation_blacklist"), ArrayList::new, holder ->
         {
-            Multimap<Item, ItemInsulationSlotsData> dataMap = ConfigHelper.parseTomlRegistry(ItemSettingsConfig.INSULATION_SLOT_OVERRIDES,
-                                                                                             ItemInsulationSlotsData::fromToml,
-                                                                                             data -> data.item().flatten(ItemRequirement::items),
-                                                                                             BuiltInRegistries.ITEM, ModRegistries.INSULATION_SLOTS_DATA);
-            holder.get().putAll(dataMap);
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, ItemInsulationSlotsData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+            holder.get().addAll(ItemSettingsConfig.INSULATION_BLACKLIST.get().stream().map(entry -> BuiltInRegistries.ITEM.get(ResourceLocation.parse(entry))).toList());
+            holder.get().addAll(getTagged(BuiltInRegistries.ITEM, ModItemTags.NOT_INSULATABLE, "insulation blacklist"));
+        });
 
-        INSULATION_BLACKLIST = addSetting(ColdSweat.createKey("insulation_blacklist"), ArrayList::new,
-                                          holder -> holder.get().addAll(ItemSettingsConfig.INSULATION_BLACKLIST.get()
-                                                    .stream()
-                                                    .map(entry -> BuiltInRegistries.ITEM.get(ResourceLocation.parse(entry)))
-                                                    .collect(ArrayList::new, List::add, List::addAll)));
+        DRYING_ITEMS = addRegistryMultimap(ColdSweat.createKey("drying_items"), ModRegistries.DRYING_ITEM_DATA, data -> true,
+                                           (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                           ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, DryingItemData.CODEC), false);
 
-        DRYING_ITEMS = addSyncedSetting(ColdSweat.createKey("drying_items"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<Item, DryingItemData> dataMap = ConfigHelper.parseTomlRegistry(ItemSettingsConfig.DRYING_ITEMS,
-                                                                                    DryingItemData::fromToml,
-                                                                                    data -> data.item().flatten(ItemRequirement::items),
-                                                                                    BuiltInRegistries.ITEM, ModRegistries.DRYING_ITEM_DATA);
-            holder.get().putAll(dataMap);
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, DryingItemData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
-
-        CHECK_SLEEP_CONDITIONS = addSetting(ColdSweat.createKey("check_sleep_conditions"), () -> true, holder -> holder.set(WorldSettingsConfig.SHOULD_CHECK_SLEEP.get()));
+        CHECK_SLEEP_CONDITIONS = addSyncedSetting(ColdSweat.createKey("check_sleep_conditions"), () -> true, holder -> holder.set(WorldSettingsConfig.SHOULD_CHECK_SLEEP.get()),
+        Codec.BOOL,
+        (saver) -> WorldSettingsConfig.SHOULD_CHECK_SLEEP.set(saver),
+        SyncType.BOTH_WAYS);
 
         SLEEP_CHECK_IGNORE_BLOCKS = addSyncedSetting(ColdSweat.createKey("sleep_check_override_blocks"), ArrayList::new, holder ->
         {
             var blocks = ConfigHelper.getBlocks(WorldSettingsConfig.SLEEPING_OVERRIDE_BLOCKS.get().toArray(new String[0]));
             holder.get().addAll(RegistryHelper.mapBuiltinRegistryTagList(BuiltInRegistries.BLOCK, blocks));
+            holder.get().addAll(getTagged(BuiltInRegistries.BLOCK, ModBlockTags.IGNORE_SLEEP_CHECK, "sleep check override blocks"));
         },
         BuiltInRegistries.BLOCK.byNameCodec().listOf(),
         (saver) -> {},
@@ -562,29 +492,13 @@ public class ConfigSettings
 
         USE_CUSTOM_ICE_DROPS = addSetting(ColdSweat.createKey("custom_ice_drops"), () -> true, holder -> holder.set(WorldSettingsConfig.CUSTOM_ICE_DROPS.get()));
 
-        FOOD_TEMPERATURES = addSyncedSetting(ColdSweat.createKey("food_temperatures"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<Item, FoodData> dataMap = ConfigHelper.parseTomlRegistry(ItemSettingsConfig.FOOD_TEMPERATURES,
-                                                                              FoodData::fromToml,
-                                                                              data -> data.item().flatten(ItemRequirement::items),
-                                                                              BuiltInRegistries.ITEM, ModRegistries.FOOD_DATA);
-            holder.get().putAll(dataMap);
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, FoodData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        FOOD_TEMPERATURES = addRegistryMultimap(ColdSweat.createKey("food_temperatures"), ModRegistries.FOOD_DATA, data -> true,
+                                                (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, FoodData.CODEC), false);
 
-        ITEM_TEMPERATURES = addSyncedSetting(ColdSweat.createKey("item_temperatures"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<Item, ItemTempData> dataMap = ConfigHelper.parseTomlRegistry(ItemSettingsConfig.ITEM_TEMPERATURES,
-                                                                                  ItemTempData::fromToml,
-                                                                                  data -> data.item().flatten(ItemRequirement::items),
-                                                                                  BuiltInRegistries.ITEM, ModRegistries.ITEM_TEMP_DATA);
-            holder.get().putAll(dataMap);
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, ItemTempData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        ITEM_TEMPERATURES = addRegistryMultimap(ColdSweat.createKey("item_temperatures"), ModRegistries.ITEM_TEMP_DATA, data -> true,
+                                                (data, registryAccess) -> RegistryHelper.getItems(data.item()),
+                                                ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ITEM, ItemTempData.CODEC), false);
 
         WATERSKIN_CONSUME_STRENGTH = addSyncedSetting(ColdSweat.createKey("waterskin_consume_strength"), () -> 50, holder -> holder.set(ItemSettingsConfig.WATERSKIN_CONSUME_STRENGTH.get()),
         Codec.INT,
@@ -605,12 +519,12 @@ public class ConfigSettings
 
         LAMP_DIMENSIONS = addSettingWithRegistries(ColdSweat.createKey("valid_lamp_dimensions"), ArrayList::new, (holder, registryAccess) ->
         {
-            List<Holder<DimensionType>> dimensions = new ArrayList<>(ItemSettingsConfig.SOULSPRING_LAMP_DIMENSIONS.get()
-                .stream()
-                .map(entry -> registryAccess.registryOrThrow(Registries.DIMENSION_TYPE).getHolder(ResourceLocation.parse(entry)).orElse(null))
-                .filter(Objects::nonNull)
-                .collect(ArrayList::new, List::add, List::addAll));
-            holder.get(registryAccess).addAll(dimensions);
+            Registry<DimensionType> dimensions = registryAccess.registryOrThrow(Registries.DIMENSION_TYPE);
+            holder.get(registryAccess).addAll(ItemSettingsConfig.SOULSPRING_LAMP_DIMENSIONS.get().stream().<Holder<DimensionType>>flatMap(entry -> dimensions.getHolder(ResourceLocation.parse(entry)).stream()).toList());
+            dimensions.getTagOrEmpty(ModDimensionTags.SOUL_LAMP_VALID).forEach(dimension ->
+            {   ColdSweat.LOGGER.info("Adding {} to valid soulspring lamp dimensions", dimension.unwrapKey().get().location());
+                holder.get(registryAccess).add(dimension);
+            });
         });
 
         HEAT_DRAINS_BACKTANK = addSetting(ColdSweat.createKey("heat_drains_backtank"), () -> true, holder ->
@@ -620,33 +534,16 @@ public class ConfigSettings
         {   if (CompatManager.isCreateLoaded()) holder.set(ItemSettingsConfig.COLD_DRAINS_BACKTANK.get());
         });
 
-        FUR_TIMINGS = addSyncedSetting(ColdSweat.createKey("fur_timings"), () -> new EntityDropData(0, 0, 0d), holder ->
-        {   List<?> entry = EntitySettingsConfig.GOAT_FUR_GROWTH_STATS.get();
-            holder.set(new EntityDropData(((Number) entry.get(0)).intValue(), ((Number) entry.get(1)).intValue(), ((Number) entry.get(2)).doubleValue()));
-        },
+        FUR_TIMINGS = addSyncedSetting(ColdSweat.createKey("fur_timings"), () -> new EntityDropData(0, 0, 0d),
+        holder -> ConfigHelper.loadToml(EntitySettingsConfig.GOAT_FUR_GROWTH_STATS, EntityDropData.TOML_CODEC, holder),
         EntityDropData.CODEC,
-        (saver) ->
-        {   List<Number> list = new ArrayList<>();
-            list.add(saver.interval());
-            list.add(saver.cooldown());
-            list.add(saver.chance());
-            EntitySettingsConfig.GOAT_FUR_GROWTH_STATS.set(list);
-        },
+        (saver) -> ConfigHelper.saveToml(EntitySettingsConfig.GOAT_FUR_GROWTH_STATS, EntityDropData.TOML_CODEC, saver),
         SyncType.BOTH_WAYS);
 
-        SHED_TIMINGS = addSyncedSetting(ColdSweat.createKey("shed_timings"), () -> new EntityDropData(0, 0, 0d), holder ->
-        {
-            List<?> entry = EntitySettingsConfig.CHAMELEON_SHED_STATS.get();
-            holder.set(new EntityDropData(((Number) entry.get(0)).intValue(), ((Number) entry.get(1)).intValue(), ((Number) entry.get(2)).doubleValue()));
-        },
+        SHED_TIMINGS = addSyncedSetting(ColdSweat.createKey("shed_timings"), () -> new EntityDropData(0, 0, 0d),
+        holder -> ConfigHelper.loadToml(EntitySettingsConfig.CHAMELEON_SHED_STATS, EntityDropData.TOML_CODEC, holder),
         EntityDropData.CODEC,
-        (saver) ->
-        {   List<Number> list = new ArrayList<>();
-            list.add(saver.interval());
-            list.add(saver.cooldown());
-            list.add(saver.chance());
-            EntitySettingsConfig.CHAMELEON_SHED_STATS.set(list);
-        },
+        (saver) -> ConfigHelper.saveToml(EntitySettingsConfig.CHAMELEON_SHED_STATS, EntityDropData.TOML_CODEC, saver),
         SyncType.BOTH_WAYS);
 
         CHAMELEON_SHED_AUTOMATICALLY = addSyncedSetting(ColdSweat.createKey("chameleon_sheds_automatically"), () -> false, holder -> holder.set(EntitySettingsConfig.CHAMELEON_SHED_AUTOMATICALLY.get()),
@@ -659,57 +556,25 @@ public class ConfigSettings
         (saver) -> EntitySettingsConfig.CHAMELEON_SHED_TIME_LIMIT.set(saver),
         SyncType.BOTH_WAYS);
 
-        ENTITY_SPAWN_BIOMES = addSettingWithRegistries(ColdSweat.createKey("entity_spawn_biomes"), RegistryMultiMap::new, (holder, registryAccess) ->
-        {
-            // Function to read biomes from configs and put them in the config settings
-            BiConsumer<List<? extends List<?>>, EntityType<?>> configReader = (configBiomes, entityType) ->
-            {
-                Multimap<Holder<Biome>, SpawnBiomeData> dataMap = ConfigHelper.getRegistryMultimap(configBiomes, registryAccess, Registries.BIOME,
-                                                                                                   toml -> SpawnBiomeData.fromToml(toml, entityType, registryAccess), data -> data.biomes());
-                ConfigLoadingHandler.modifyEntries(dataMap, ModRegistries.ENTITY_SPAWN_BIOME_DATA);
+        ENTITY_SPAWN_BIOMES = addRegistryMultimap(ColdSweat.createKey("entity_spawn_biomes"), ModRegistries.ENTITY_SPAWN_BIOME_DATA, data -> true,
+                                                  (data, registryAccess) -> RegistryHelper.getHolders(Registries.BIOME, data.biomes(), registryAccess),
+                                                  null, true);
 
-                holder.get(registryAccess).putAll(dataMap);
-            };
+        INSULATED_MOUNTS = addRegistryMultimap(ColdSweat.createKey("insulated_entities"), ModRegistries.MOUNT_DATA, data -> true,
+                                               (data, registryAccess) -> RegistryHelper.getEntities(data.entity()),
+                                               null, false);
 
-            // Parse goat and chameleon biomes
-            configReader.accept(EntitySettingsConfig.CHAMELEON_SPAWN_BIOMES.get(), ModEntities.CHAMELEON.get());
-            configReader.accept(EntitySettingsConfig.GOAT_SPAWN_BIOMES.get(), EntityType.GOAT);
-        });
+        ENTITY_TEMPERATURES = addRegistryMultimap(ColdSweat.createKey("entity_temperatures"), ModRegistries.ENTITY_TEMP_DATA, data -> true,
+                                                  (data, registryAccess) -> RegistryHelper.getEntities(data.entity()),
+                                                  null, false);
 
-        INSULATED_MOUNTS = addSetting(ColdSweat.createKey("insulated_entities"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<EntityType<?>, MountData> dataMap = ConfigHelper.parseTomlRegistry(EntitySettingsConfig.INSULATED_MOUNTS,
-                                                                                        MountData::fromToml,
-                                                                                        data -> data.entity().flatten(EntityRequirement::entities),
-                                                                                        BuiltInRegistries.ENTITY_TYPE, ModRegistries.MOUNT_DATA);
-            holder.get().putAll(dataMap);
-        });
+        ENTITY_CLIMATES = addRegistryMultimap(ColdSweat.createKey("entity_climates"), ModRegistries.ENTITY_CLIMATE_DATA, data -> true,
+                                              (data, registryAccess) -> RegistryHelper.getEntities(data.entity()),
+                                              ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ENTITY_TYPE, EntityClimateData.CODEC), false);
 
-        ENTITY_TEMPERATURES = addSetting(ColdSweat.createKey("entity_temperatures"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<EntityType<?>, EntityTempData> dataMap = ConfigHelper.parseTomlRegistry(EntitySettingsConfig.ENTITY_TEMPERATURES,
-                                                                                             EntityTempData::fromToml,
-                                                                                             data -> data.entity().flatten(EntityRequirement::entities),
-                                                                                             BuiltInRegistries.ENTITY_TYPE, ModRegistries.ENTITY_TEMP_DATA);
-            holder.get().putAll(dataMap);
-        });
-
-        ENTITY_CLIMATES = addSyncedSetting(ColdSweat.createKey("entity_climates"), RegistryMultiMap::new, holder ->
-        {
-            Multimap<EntityType<?>, EntityClimateData> dataMap = ConfigHelper.parseTomlRegistry(EntitySettingsConfig.ENTITY_CLIMATES,
-                                                                                                 EntityClimateData::fromToml,
-                                                                                                 data -> data.entity().flatten(EntityRequirement::entities),
-                                                                                                 BuiltInRegistries.ENTITY_TYPE, ModRegistries.ENTITY_CLIMATE_DATA);
-            holder.get().putAll(dataMap);
-        },
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ENTITY_TYPE, EntityClimateData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
-
-        ENTITY_TEMP_EFFECTS = addSyncedSetting(ColdSweat.createKey("temp_effects"), RegistryMultiMap::new, holder -> {},
-        ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ENTITY_TYPE, TempEffectsData.CODEC),
-        (saver) -> {},
-        SyncType.ONE_WAY);
+        ENTITY_TEMP_EFFECTS = addRegistryMultimap(ColdSweat.createKey("temp_effects"), ModRegistries.TEMP_EFFECTS_DATA, data -> true,
+                                                  (data, registryAccess) -> RegistryHelper.getEntities(data.entity()),
+                                                  ExtraCodecs.builtinMultimapCodec(BuiltInRegistries.ENTITY_TYPE, TempEffectsData.CODEC), false);
 
         ENABLE_ENTITY_CLIMATES = addSyncedSetting(ColdSweat.createKey("enable_entity_climates"), () -> true, holder -> holder.set(EntitySettingsConfig.ENABLE_ENTITY_CLIMATES.get()),
         Codec.BOOL,
@@ -732,6 +597,7 @@ public class ConfigSettings
         {
             var blocks = ConfigHelper.getBlocks(WorldSettingsConfig.SOURCE_SPREAD_WHITELIST.get().toArray(new String[0]));
             holder.get().addAll(RegistryHelper.mapBuiltinRegistryTagList(BuiltInRegistries.BLOCK, blocks));
+            holder.get().addAll(getTagged(BuiltInRegistries.BLOCK, ModBlockTags.HEARTH_SPREAD_WHITELIST, "hearth spread whitelist"));
         },
         ExtraCodecs.setOf(BuiltInRegistries.BLOCK.byNameCodec()),
         saver -> {},
@@ -741,6 +607,7 @@ public class ConfigSettings
         {
             var blocks = ConfigHelper.getBlocks(WorldSettingsConfig.SOURCE_SPREAD_BLACKLIST.get().toArray(new String[0]));
             holder.get().addAll(RegistryHelper.mapBuiltinRegistryTagList(BuiltInRegistries.BLOCK, blocks));
+            holder.get().addAll(getTagged(BuiltInRegistries.BLOCK, ModBlockTags.HEARTH_SPREAD_BLACKLIST, "hearth spread blacklist"));
         },
         ExtraCodecs.setOf(BuiltInRegistries.BLOCK.byNameCodec()),
         saver -> {},
@@ -866,11 +733,6 @@ public class ConfigSettings
         },
         SyncType.BOTH_WAYS);
 
-        INSULATION_STRENGTH = addSyncedSetting(ColdSweat.createKey("insulation_strength"), () -> 1d, holder -> holder.set(ItemSettingsConfig.INSULATION_STRENGTH.get()),
-        ExtraCodecs.DOUBLE,
-        (saver) -> ItemSettingsConfig.INSULATION_STRENGTH.set(saver),
-        SyncType.BOTH_WAYS);
-
         DISABLED_MODIFIERS = addSetting(ColdSweat.createKey("disabled_modifiers"), ArrayList::new, holder -> holder.get().addAll(MainSettingsConfig.DISABLED_TEMP_MODIFIERS.get().stream().map(ResourceLocation::parse).toList()));
 
         MODIFIER_TICK_RATE = addSyncedSetting(ColdSweat.createKey("modifier_tick_rate"), () -> 1.0, holder -> holder.set(MainSettingsConfig.MODIFIER_TICK_RATE.get()),
@@ -903,22 +765,16 @@ public class ConfigSettings
         (saver) -> MainSettingsConfig.ACCLIMATION_SPEED.set(saver),
         SyncType.BOTH_WAYS);
 
-        MIN_ACCLIMATION_RANGE = addSyncedSetting(ColdSweat.createKey("min_acclimation_range"), () -> Pair.of(0.0, 0.0), holder ->
-        {
-            List<? extends Number> range = MainSettingsConfig.MIN_ACCLIMATION_RANGE.get();
-            holder.set(Pair.of(range.get(0).doubleValue(), range.get(1).doubleValue()));
-        },
+        MIN_ACCLIMATION_RANGE = addSyncedSetting(ColdSweat.createKey("min_acclimation_range"), () -> Pair.of(0.0, 0.0),
+        holder -> ConfigHelper.loadToml(MainSettingsConfig.MIN_ACCLIMATION_RANGE, TomlCodec.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE), holder),
         ExtraCodecs.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE),
-        (saver) -> MainSettingsConfig.MIN_ACCLIMATION_RANGE.set(List.of(saver.getFirst(), saver.getSecond())),
+        (saver) -> ConfigHelper.saveToml(MainSettingsConfig.MIN_ACCLIMATION_RANGE, TomlCodec.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE), saver),
         SyncType.BOTH_WAYS);
 
-        MAX_ACCLIMATION_RANGE = addSyncedSetting(ColdSweat.createKey("max_acclimation_range"), () -> Pair.of(0.0, 0.0), holder ->
-        {
-            List<? extends Number> range = MainSettingsConfig.MAX_ACCLIMATION_RANGE.get();
-            holder.set(Pair.of(range.get(0).doubleValue(), range.get(1).doubleValue()));
-        },
+        MAX_ACCLIMATION_RANGE = addSyncedSetting(ColdSweat.createKey("max_acclimation_range"), () -> Pair.of(0.0, 0.0),
+        holder -> ConfigHelper.loadToml(MainSettingsConfig.MAX_ACCLIMATION_RANGE, TomlCodec.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE), holder),
         ExtraCodecs.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE),
-        (saver) -> MainSettingsConfig.MAX_ACCLIMATION_RANGE.set(List.of(saver.getFirst(), saver.getSecond())),
+        (saver) -> ConfigHelper.saveToml(MainSettingsConfig.MAX_ACCLIMATION_RANGE, TomlCodec.pair(ExtraCodecs.DOUBLE, ExtraCodecs.DOUBLE), saver),
         SyncType.BOTH_WAYS);
 
         DISABLED_MOD_COMPAT = addSetting(ColdSweat.createKey("disabled_mod_compat"), ArrayList::new, holder ->
@@ -1205,6 +1061,60 @@ public class ConfigSettings
         return holder;
     }
 
+    /**
+     * Adds a setting that is filled from a registry's entries, where each key can have multiple values.
+     * @param filter Chooses which entries are used
+     * @param keyGetter The keys that each entry is assigned to
+     * @param codec Only used to display the setting. May be null
+     * @param requireRegistries Whether the setting can only be accessed with a {@link RegistryAccess}
+     */
+    public static <K, V extends ConfigData> DynamicHolder<Multimap<K, V>> addRegistryMultimap(ResourceLocation id, RegistryHolder<V> registry, Predicate<V> filter,
+                                                                                              BiFunction<V, RegistryAccess, ? extends Collection<K>> keyGetter,
+                                                                                              @Nullable Codec<Multimap<K, V>> codec, boolean requireRegistries)
+    {   return addRegistrySetting(id, RegistryMultiMap::new, registry, filter, keyGetter, Multimap::put, codec, requireRegistries);
+    }
+
+    /**
+     * Adds a setting that is filled from a registry's entries, where each key has the value with the highest priority:<br>
+     * The config folder, then datapacks, then "default" datapack entries, then scripts and events, then TOML.
+     * @param filter Chooses which entries are used
+     * @param keyGetter The keys that each entry is assigned to
+     * @param codec Only used to display the setting. May be null
+     */
+    public static <K, V extends ConfigData> DynamicHolder<Map<K, V>> addRegistryMap(ResourceLocation id, RegistryHolder<V> registry, Predicate<V> filter,
+                                                                                    BiFunction<V, RegistryAccess, ? extends Collection<K>> keyGetter,
+                                                                                    @Nullable Codec<Map<K, V>> codec)
+    {
+        return addRegistrySetting(id, HashMap::new, registry, filter, keyGetter,
+                                  // Entries are ordered by priority, but later entries in a TOML list replace earlier ones
+                                  (map, key, data) -> map.merge(key, data, (current, added) -> current.source() == ConfigData.Source.TOML && added.source() == ConfigData.Source.TOML ? added : current),
+                                  codec, true);
+    }
+
+    private static <T, K, V extends ConfigData> DynamicHolder<T> addRegistrySetting(ResourceLocation id, Supplier<T> defaultVal, RegistryHolder<V> registry, Predicate<V> filter,
+                                                                                    BiFunction<V, RegistryAccess, ? extends Collection<K>> keyGetter, TriConsumer<T, K, V> adder,
+                                                                                    @Nullable Codec<T> codec, boolean requireRegistries)
+    {
+        DynamicHolder<T> holder = DynamicHolder.createFromRegistry(id, defaultVal, (setting, registryAccess) ->
+        {
+            T value = setting.get(registryAccess);
+            for (V data : registry.getLoaded(registryAccess))
+            {   if (filter.test(data)) keyGetter.apply(data, registryAccess).forEach(key -> adder.accept(value, key, data));
+            }
+        }, codec, requireRegistries);
+        CONFIG_SETTINGS.put(id, holder);
+        REGISTRY_SETTINGS.put(holder, registry);
+        return holder;
+    }
+
+    // Tags are empty until a world is loaded
+    private static <T> List<T> getTagged(Registry<T> registry, TagKey<T> tag, String description)
+    {
+        List<T> elements = registry.getTag(tag).map(holders -> holders.stream().map(Holder::value).toList()).orElse(List.of());
+        elements.forEach(element -> ColdSweat.LOGGER.info("Adding {} to {}", registry.getKey(element), description));
+        return elements;
+    }
+
     public static <T> DynamicHolder<T> addClientSetting(ResourceLocation id, Supplier<T> defaultVal, Consumer<DynamicHolder<T>> loader, Consumer<T> saver)
     {
         if (EffectiveSide.get().isClient())
@@ -1251,10 +1161,16 @@ public class ConfigSettings
         });
     }
 
+    /**
+     * Loads settings from TOML and registries
+     */
     public static void load(RegistryAccess registryAccess, boolean replace)
     {
         if (registryAccess != null)
-        {   CONFIG_SETTINGS.values().forEach(dynamicHolder -> dynamicHolder.load(registryAccess, replace));
+        {
+            CONFIG_SETTINGS.values().forEach(dynamicHolder ->
+            {   dynamicHolder.load(registryAccess, replace);
+            });
         }
         else
         {

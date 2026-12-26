@@ -4,8 +4,8 @@ import blusunrize.immersiveengineering.api.tool.ExternalHeaterHandler;
 import com.momosoftworks.coldsweat.api.registry.SpreadRuleRegistry;
 import com.momosoftworks.coldsweat.common.blockentity.HearthBlockEntity;
 import com.momosoftworks.coldsweat.common.entity.Chameleon;
+import com.momosoftworks.coldsweat.config.legacy.ModUpdater;
 import com.momosoftworks.coldsweat.compat.CompatManager;
-import com.momosoftworks.coldsweat.config.ModUpdater;
 import com.momosoftworks.coldsweat.config.spec.*;
 import com.momosoftworks.coldsweat.core.init.*;
 import com.momosoftworks.coldsweat.util.registries.ModGameRules;
@@ -27,6 +27,7 @@ import net.neoforged.fml.loading.FMLLoader;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.capabilities.RegisterCapabilitiesEvent;
 import net.neoforged.neoforge.event.entity.RegisterSpawnPlacementsEvent;
+import net.neoforged.neoforge.items.wrapper.SidedInvWrapper;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -78,6 +79,8 @@ public class ColdSweat
 
         // Handle config updates
         ModUpdater.updateFileNames();
+        ModUpdater.updateConfigFormats();
+        ModUpdater.updateItemNames();
 
         // Setup configs
         MainSettingsConfig.setup(modContainer);
@@ -121,6 +124,8 @@ public class ColdSweat
     {
         for (BlockEntityType<? extends HearthBlockEntity> blockEntityType : List.of(ModBlockEntities.HEARTH.value(), ModBlockEntities.BOILER.value(), ModBlockEntities.ICEBOX.value()))
         {
+            // Register item handlers so pipes can access hearth-like blocks
+            event.registerBlockEntity(Capabilities.ItemHandler.BLOCK, blockEntityType, SidedInvWrapper::new);
             // Register fluid handlers for hearth-like blocks
             event.registerBlockEntity(Capabilities.FluidHandler.BLOCK, blockEntityType, (hearthLike, facing) -> hearthLike.getFuelHandler());
             // Compat for Immersive Engineering

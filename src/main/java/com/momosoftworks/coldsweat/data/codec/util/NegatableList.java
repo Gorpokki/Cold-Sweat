@@ -1,8 +1,11 @@
 package com.momosoftworks.coldsweat.data.codec.util;
 
 import com.mojang.datafixers.util.Either;
+import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.DataResult;
+import com.mojang.serialization.Decoder;
+import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import io.netty.buffer.ByteBuf;
 import net.minecraft.network.codec.StreamCodec;
@@ -17,7 +20,6 @@ public class NegatableList<T>
 {
     private final List<T> requirements;
     private final List<T> exclusions;
-    private final boolean singleton;
     private final boolean requireAll;
     private final boolean excludeAll;
 
@@ -37,8 +39,20 @@ public class NegatableList<T>
     public static <T> Codec<NegatableList<T>> codec(Codec<T> codec)
     {
         Codec<NegatableList<T>> listCodec = getCodec(codec);
+        // Explicitly check for negatable list fields
+        Codec<T> elementCodec = Codec.of(codec, new Decoder<>()
+        {
+            @Override
+            public <O> DataResult<Pair<T, O>> decode(DynamicOps<O> ops, O input)
+            {
+                if (ops.get(input, "require").result().isPresent() || ops.get(input, "exclude").result().isPresent())
+                {   return DataResult.error(() -> "Not a single element: " + input);
+                }
+                return codec.decode(ops, input);
+            }
+        });
 
-        return Codec.either(codec, listCodec).comapFlatMap(
+        return Codec.either(elementCodec, listCodec).comapFlatMap(
                 either -> {
                     if (either.right().isPresent())
                     {   return DataResult.success(either.right().get());
@@ -46,7 +60,7 @@ public class NegatableList<T>
                     else return DataResult.success(new NegatableList<>(either.left().get()));
                 },
                 list -> {
-                    if (list.singleton && list.exclusions.isEmpty())
+                    if (list.isSingleton())
                     {   return Either.left(list.requirements.get(0));
                     }
                     else return Either.right(list);
@@ -70,7 +84,7 @@ public class NegatableList<T>
                     }
                 },
                 list -> {
-                    if (list.singleton && list.exclusions.isEmpty())
+                    if (list.isSingleton())
                     {   return Either.left(list.requirements);
                     }
                     else return Either.right(list);
@@ -115,7 +129,6 @@ public class NegatableList<T>
     {
         this.requirements = new ArrayList<>();
         this.exclusions = new ArrayList<>();
-        this.singleton = false;
         this.requireAll = false;
         this.excludeAll = false;
     }
@@ -124,7 +137,6 @@ public class NegatableList<T>
     {
         this.requirements = new ArrayList<>(List.of(requirement));
         this.exclusions = new ArrayList<>();
-        this.singleton = true;
         this.requireAll = false;
         this.excludeAll = false;
     }
@@ -133,7 +145,6 @@ public class NegatableList<T>
     {
         this.requirements = new ArrayList<>(requirements);
         this.exclusions = new ArrayList<>();
-        this.singleton = requirements.size() == 1;
         this.requireAll = requireAll;
         this.excludeAll = excludeAll;
     }
@@ -145,12 +156,15 @@ public class NegatableList<T>
     {
         this.requirements = new ArrayList<>(requirements);
         this.exclusions = new ArrayList<>(exclusions);
-        this.singleton = exclusions.isEmpty() && requirements.size() == 1;
         this.requireAll = requireAll;
         this.excludeAll = excludeAll;
     }
     public NegatableList(Collection<T> requirements, Collection<T> exclusions)
     {   this(requirements, exclusions, false, false);
+    }
+
+    public NegatableList<T> copy()
+    {   return new NegatableList<>(this.requirements, this.exclusions, this.requireAll, this.excludeAll);
     }
 
     public List<T> requirements()
@@ -166,6 +180,11 @@ public class NegatableList<T>
         {   this.exclusions.add(element);
         }
         else this.requirements.add(element);
+    }
+
+    // Written without the "require" and "exclude" fields
+    private boolean isSingleton()
+    {   return this.requirements.size() == 1 && this.exclusions.isEmpty();
     }
 
     public boolean isEmpty()
@@ -207,6 +226,24 @@ public class NegatableList<T>
         return new NegatableList<>(requirements, exclusions, this.requireAll, this.excludeAll);
     }
 
+    /**
+     * Like {@link #flatten}, but keeps the exclusions within each requirement, and turns excluded elements' requirements into exclusions.
+     */
+    public <N> NegatableList<N> merge(Function<T, NegatableList<N>> mapper)
+    {
+        NegatableList<N> merged = new NegatableList<>();
+        this.requirements.stream().map(mapper).forEach(list -> list.forEach(el -> merged.add(el, false), el -> merged.add(el, true)));
+        this.exclusions.stream().map(mapper).forEach(list -> list.requirements.forEach(el -> merged.add(el, true)));
+        return merged;
+    }
+
+    /**
+     * @return The first requirement, if any
+     */
+    public Optional<T> first()
+    {   return this.requirements.stream().findFirst();
+    }
+
     public boolean test(Predicate<T> test)
     {
         if (!this.requirements.isEmpty())
@@ -223,7 +260,9 @@ public class NegatableList<T>
                     {   break require;
                     }
                 }
-                return this.requireAll;
+                if (!this.requireAll)
+                {   return false;
+                }
             }
         }
         if (!this.exclusions.isEmpty())

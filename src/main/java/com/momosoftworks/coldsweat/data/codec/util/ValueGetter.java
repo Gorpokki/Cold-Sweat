@@ -15,20 +15,29 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.properties.Property;
 
+import javax.annotation.Nullable;
 import java.util.*;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 public record ValueGetter<T>(Type type, String path, Function<Map<String, Object>, T> getter)
 {
     public T get(Map<String, Object> sources)
     {   return getter.apply(sources);
+    }
+
+    public boolean isConstant()
+    {   return type == Type.CONSTANT;
+    }
+
+    /**
+     * @return The sign of a constant number, or 0 if this is an expression
+     */
+    public double constantSign()
+    {   return isConstant() && get(Map.of()) instanceof Number number ? Math.signum(number.doubleValue()) : 0;
     }
 
     public Set<String> parameters()
@@ -71,39 +80,6 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
 
     public static <T> ValueGetter<T> of(Function<Map<String, Object>, T> getter)
     {   return new ValueGetter<>(Type.EXPRESSION, "custom", getter);
-    }
-
-    public static <T> ValueGetter<T> parse(Supplier<Object> value, Codec<T> codec, T defaultValue)
-    {
-        try
-        {
-            Object val = value.get();
-            if (val instanceof String s)
-            {
-                ValueGetter<T> getter = parseString(s, codec, defaultValue);
-                if (getter != null) return getter;
-            }
-            if (val instanceof Number n)
-            {
-                // Decode through the codec so widening conversions happen (e.g. TOML Integer → Double).
-                T decoded = recode(codec, n).orElse(defaultValue);
-                return new ValueGetter<>(Type.CONSTANT, null, sources -> decoded);
-            }
-            return new ValueGetter<>(Type.CONSTANT, null, sources -> (T) val);
-        }
-        catch (Exception e)
-        {   return new ValueGetter<>(Type.CONSTANT, null, sources -> defaultValue);
-        }
-    }
-
-    public static <T> ValueGetter<Optional<T>> parseOptional(Object value, Codec<T> codec)
-    {
-        if (value instanceof String s)
-        {
-            ValueGetter<Optional<T>> getter = parseStringOptional(s, codec);
-            if (getter != null) return getter;
-        }
-        return new ValueGetter<>(Type.CONSTANT, null, sources -> Optional.of((T) value));
     }
 
     public static <T> Codec<ValueGetter<T>> codec(Codec<T> valueCodec, T defaultValue)
@@ -176,9 +152,9 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
     {
         if (!s.contains("{")) return null;
         if (isSimpleGetter(s)) return simpleGetter(s, codec);
-        ValueGetter<T> formula = formulaGetter(s);
+        ValueGetter<Double> formula = formulaGetter(s);
         if (formula == null) return null;
-        return new ValueGetter<>(formula.type, formula.path, sources -> Optional.of(formula.get(sources)));
+        return new ValueGetter<>(formula.type, formula.path, sources -> recode(codec, formula.get(sources)));
     }
 
     private static <T> ValueGetter<Optional<T>> simpleGetter(String s, Codec<T> codec)
@@ -193,10 +169,8 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
             Object source = sources.get(sourceName);
             if (source instanceof BlockState state)
             {
-                StateDefinition<Block, BlockState> stateDefinition = state.getBlock().getStateDefinition();
-                Property prop = stateDefinition.getProperty(varPath);
-                if (prop == null) return Optional.empty();
-                Object value = state.getValue(prop);
+                Object value = getStateValue(state, varPath);
+                if (value == null) return Optional.empty();
                 if (value instanceof Number n)
                 {   value = recode(codec, n).orElse(null);
                 }
@@ -238,6 +212,7 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
         if (source instanceof Entity e)       return EntityHelper.getFullData(e);
         if (source instanceof ItemStack i)    return ItemStackHelper.serializeComponentsUnsafe(i);
         if (source instanceof BlockEntity be) return WorldHelper.getFullData(be);
+        if (source instanceof CompoundTag tag) return tag;
         return null;
     }
 
@@ -251,6 +226,24 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
             current = compound.get(part);
         }
         return current;
+    }
+
+    @Nullable
+    private static Object getStateValue(BlockState state, String property)
+    {
+        Property<?> prop = state.getBlock().getStateDefinition().getProperty(property);
+        return prop != null ? state.getValue(prop) : null;
+    }
+
+    private static double getNumber(Object source, String path)
+    {
+        if (source instanceof BlockState state)
+        {
+            Object value = getStateValue(state, path);
+            return value instanceof Number num ? num.doubleValue()
+                 : Boolean.TRUE.equals(value) ? 1 : 0;
+        }
+        return tagToDouble(findTag(path, getSourceNbt(source)));
     }
 
     private static double tagToDouble(Tag tag)
@@ -277,6 +270,39 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
                 case '%' -> sources -> left.evaluate(sources) % right.evaluate(sources);
                 case '^' -> sources -> Math.pow(left.evaluate(sources), right.evaluate(sources));
                 default  -> throw new IllegalArgumentException("Unknown operator: " + op);
+            };
+        }
+
+        static Expression function(String name, List<Expression> args)
+        {
+            Expression[] argArray = args.toArray(new Expression[0]);
+            return switch (name)
+            {
+                case "min" ->
+                {
+                    if (argArray.length < 1) throw new IllegalArgumentException("min() requires at least 1 argument");
+                    yield sources ->
+                    {
+                        double result = argArray[0].evaluate(sources);
+                        for (int i = 1; i < argArray.length; i++)
+                        {   result = Math.min(result, argArray[i].evaluate(sources));
+                        }
+                        return result;
+                    };
+                }
+                case "max" ->
+                {
+                    if (argArray.length < 1) throw new IllegalArgumentException("max() requires at least 1 argument");
+                    yield sources ->
+                    {
+                        double result = argArray[0].evaluate(sources);
+                        for (int i = 1; i < argArray.length; i++)
+                        {   result = Math.max(result, argArray[i].evaluate(sources));
+                        }
+                        return result;
+                    };
+                }
+                default -> throw new IllegalArgumentException("Unknown function: " + name);
             };
         }
     }
@@ -365,7 +391,7 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
                 String sourceName = parts[0].trim();
                 String nbtPath    = parts[1].trim();
                 pos = end + 1;
-                return sources -> tagToDouble(findTag(nbtPath, getSourceNbt(sources.get(sourceName))));
+                return sources -> getNumber(sources.get(sourceName), nbtPath);
             }
 
             if (Character.isDigit(c) || c == '.')
@@ -385,6 +411,36 @@ public record ValueGetter<T>(Type type, String path, Function<Map<String, Object
                     throw new IllegalArgumentException("Expected closing ')'");
                 pos++;
                 return inner;
+            }
+
+            if (Character.isLetter(c))
+            {
+                int start = pos;
+                while (pos < s.length() && Character.isLetterOrDigit(s.charAt(pos))) pos++;
+                String name = s.substring(start, pos).toLowerCase(Locale.ROOT);
+                skipWS();
+                if (pos >= s.length() || s.charAt(pos) != '(')
+                    throw new IllegalArgumentException("Expected '(' after function '" + name + "'");
+                pos++;
+                List<Expression> args = new ArrayList<>();
+                skipWS();
+                if (pos < s.length() && s.charAt(pos) != ')')
+                {
+                    while (true)
+                    {
+                        args.add(parseAddSub());
+                        skipWS();
+                        if (pos < s.length() && s.charAt(pos) == ',')
+                        {   pos++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (pos >= s.length() || s.charAt(pos) != ')')
+                    throw new IllegalArgumentException("Expected closing ')' for function '" + name + "'");
+                pos++;
+                return Expression.function(name, args);
             }
 
             throw new IllegalArgumentException("Unexpected character '" + c + "' at position " + pos);

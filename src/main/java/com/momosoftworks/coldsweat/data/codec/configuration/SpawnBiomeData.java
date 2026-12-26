@@ -3,14 +3,13 @@ package com.momosoftworks.coldsweat.data.codec.configuration;
 import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
-import com.momosoftworks.coldsweat.ColdSweat;
 import com.momosoftworks.coldsweat.data.codec.impl.ConfigData;
 import com.momosoftworks.coldsweat.data.codec.requirement.LocationRequirement;
 import com.momosoftworks.coldsweat.data.codec.util.IntegerBounds;
 import com.momosoftworks.coldsweat.data.codec.util.NegatableList;
+import com.momosoftworks.coldsweat.data.codec.util.TomlCodec;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import com.momosoftworks.coldsweat.util.serialization.OptionalHolder;
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.TagKey;
@@ -18,9 +17,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.biome.Biome;
 
-import javax.annotation.Nullable;
 import java.util.Collection;
-import java.util.List;
 
 public class SpawnBiomeData extends ConfigData
 {
@@ -60,14 +57,26 @@ public class SpawnBiomeData extends ConfigData
              category, weight, count, location);
     }
 
-    public static final Codec<SpawnBiomeData> CODEC = createCodec(RecordCodecBuilder.mapCodec(instance -> instance.group(
+    public static final Codec<SpawnBiomeData> CODEC = createCodec(RecordCodecBuilder.create(instance -> instance.group(
             NegatableList.listCodec(ConfigHelper.tagOrHolderCodec(Registries.BIOME)).fieldOf("biomes").forGetter(SpawnBiomeData::biomes),
             NegatableList.listCodec(ConfigHelper.tagOrBuiltinCodec(Registries.ENTITY_TYPE, BuiltInRegistries.ENTITY_TYPE)).fieldOf("entities").forGetter(SpawnBiomeData::entities),
             MobCategory.CODEC.fieldOf("category").forGetter(SpawnBiomeData::category),
             Codec.INT.fieldOf("weight").forGetter(SpawnBiomeData::weight),
-            IntegerBounds.CODEC.optionalFieldOf("count", IntegerBounds.NONE).forGetter(SpawnBiomeData::count),
+            IntegerBounds.CODEC.optionalFieldOf("count", new IntegerBounds(1, 1)).forGetter(SpawnBiomeData::count),
             NegatableList.codec(LocationRequirement.CODEC).optionalFieldOf("location", new NegatableList<>()).forGetter(SpawnBiomeData::location)
     ).apply(instance, SpawnBiomeData::new)));
+
+    /**
+     * Format: {@code ["biome_id", weight]}
+     */
+    public static Codec<SpawnBiomeData> tomlCodec(EntityType<?> entityType)
+    {
+        return TomlCodec.create(instance -> instance.group(
+                TomlCodec.element(ConfigHelper.holderListCodec(Registries.BIOME), "biome_id").forGetter(SpawnBiomeData::biomes),
+                TomlCodec.element(Codec.INT, "weight").forGetter(SpawnBiomeData::weight)
+        ).apply(instance, (biomes, weight) -> new SpawnBiomeData(biomes, new NegatableList<>(Either.right(entityType)), MobCategory.CREATURE,
+                                                                 weight, new IntegerBounds(1, 1), new NegatableList<>())));
+    }
 
     public NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes()
     {   return biomes;
@@ -86,23 +95,6 @@ public class SpawnBiomeData extends ConfigData
     }
     public NegatableList<LocationRequirement> location()
     {   return location;
-    }
-
-    @Nullable
-    public static SpawnBiomeData fromToml(List<?> entry, EntityType<?> entityType, RegistryAccess registryAccess)
-    {
-        if (entry.size() < 2)
-        {   ColdSweat.LOGGER.error("Error parsing entity spawn biome config: not enough arguments");
-            return null;
-        }
-        NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes = ConfigHelper.parseRegistryItems(Registries.BIOME, registryAccess, (String) entry.get(0));
-        if (biomes.isEmpty()) return null;
-
-        SpawnBiomeData result =  new SpawnBiomeData(biomes, new NegatableList<>(Either.right(entityType)),
-                                                    MobCategory.CREATURE, ((Number) entry.get(1)).intValue(),
-                                                    new IntegerBounds(1, 1), new NegatableList<>());
-        result.setConfigType(Type.TOML);
-        return result;
     }
 
     @Override

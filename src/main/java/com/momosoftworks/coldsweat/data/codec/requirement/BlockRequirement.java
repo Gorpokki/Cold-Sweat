@@ -2,17 +2,20 @@ package com.momosoftworks.coldsweat.data.codec.requirement;
 
 import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import com.momosoftworks.coldsweat.data.codec.util.ExtraCodecs;
 import com.momosoftworks.coldsweat.data.codec.util.IntegerBounds;
 import com.momosoftworks.coldsweat.data.codec.util.NegatableList;
+import com.momosoftworks.coldsweat.data.codec.util.TomlCodec;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.TagKey;
+import net.minecraft.util.StringRepresentable;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -22,7 +25,12 @@ import net.minecraft.world.level.block.state.StateHolder;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.FluidState;
 
+import javax.annotation.Nullable;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> blocks, StateRequirement state,
                                NbtRequirement nbt, List<Direction> sturdyFaces, Optional<Boolean> replaceable)
@@ -94,8 +102,27 @@ public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> block
 
     public record StateRequirement(Map<String, Object> properties)
     {
-        public static final Codec<StateRequirement> CODEC = Codec.unboundedMap(Codec.STRING, ExtraCodecs.anyOf(Codec.BOOL, IntegerBounds.CODEC, Codec.STRING, Codec.STRING.listOf()))
-                                                                 .xmap(StateRequirement::new, StateRequirement::properties);
+        public static final Codec<StateRequirement> CODEC = Codec.unboundedMap(Codec.STRING, ExtraCodecs.anyOf(ExtraCodecs.STRICT_BOOL, IntegerBounds.CODEC, Codec.STRING, Codec.STRING.listOf()))
+                                                                 .xmap(StateRequirement::new, StateRequirement::getSerializableProperties);
+
+        // Same format as NbtRequirement. Either end can be left out
+        private static final Pattern RANGE_PATTERN = Pattern.compile("(-?\\d{1,9})?\\s*:\\s*(-?\\d{1,9})?");
+
+        /**
+         * Predicates in the format {@code "lit=true,level=1:7,facing=north|south"}
+         */
+        public static final Codec<Map<String, String>> TOML_CODEC = TomlCodec.commaSeparated(Codec.STRING).comapFlatMap(predicates ->
+        {
+            Map<String, String> values = new HashMap<>();
+            for (String predicate : predicates)
+            {
+                String[] pair = predicate.split("=", 2);
+                if (pair.length < 2) return DataResult.error(() -> "Expected \"property=value\", got \"" + predicate + "\"");
+                values.put(pair[0], pair[1]);
+            }
+            return DataResult.success(values);
+        },
+        values -> values.entrySet().stream().map(entry -> entry.getKey() + "=" + entry.getValue()).toList());
 
         public static final StateRequirement NONE = new StateRequirement(new HashMap<>());
 
@@ -122,9 +149,7 @@ public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> block
                 }
                 if (value instanceof IntegerBounds bounds)
                 {
-                    if (!property.getPossibleValues().contains(bounds.min())
-                    || !property.getPossibleValues().contains(bounds.max())
-                    || !bounds.test((Integer) state.getValue(property)))
+                    if (!(state.getValue(property) instanceof Integer number) || !bounds.test(number))
                     {   return false;
                     }
                 }
@@ -135,7 +160,7 @@ public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> block
                     }
                     for (Object val : list)
                     {
-                        if (state.getValue(property).toString().equals(val.toString()))
+                        if (getValueName(state.getValue(property)).equals(getValueName(val)))
                         {   continue testStates;
                         }
                     }
@@ -150,8 +175,7 @@ public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> block
                 }
                 else
                 {
-                    if (!property.getPossibleValues().contains(value)
-                    || !state.getValue(property).toString().equals(value.toString()))
+                    if (!getValueName(state.getValue(property)).equals(getValueName(value)))
                     {   return false;
                     }
                 }
@@ -159,34 +183,80 @@ public record BlockRequirement(NegatableList<Either<TagKey<Block>, Block>> block
             return true;
         }
 
-        public static StateRequirement fromToml(String[] entries, Block block)
-        {   return fromToml(Arrays.asList(entries), block);
+        private static String getValueName(Object value)
+        {   return value instanceof StringRepresentable named ? named.getSerializedName() : value.toString();
         }
 
-        public static StateRequirement fromToml(List<String> entries, Block block)
+        // Block property values are converted to the types used in JSON
+        private Map<String, Object> getSerializableProperties()
         {
-            Map<String, Object> blockPredicates = new HashMap<>();
+            Map<String, Object> serializable = new HashMap<>();
+            properties.forEach((key, value) ->
+            {   serializable.put(key, value instanceof Integer number ? new IntegerBounds(number, number)
+                                    : value instanceof Boolean || value instanceof IntegerBounds ? value
+                                    : value instanceof List<?> list ? list.stream().map(StateRequirement::getValueName).toList()
+                                    : getValueName(value));
+            });
+            return serializable;
+        }
 
-            // Iterate predicates
-            for (String predicate : entries)
+        /**
+         * @param block The block whose properties are used. If null, the values are kept as strings.
+         */
+        public static StateRequirement parse(Map<String, String> predicates, @Nullable Block block)
+        {
+            Map<String, Object> properties = new HashMap<>();
+            predicates.forEach((key, value) ->
             {
-                // Split predicate into key-value pairs separated by "="
-                String[] pair = predicate.split("=");
-                String key = pair[0];
-                String value = pair[1];
-
-                // Get the property with the given name
-                Property<?> property = block.getStateDefinition().getProperty(key);
-                if (property != null)
-                {
-                    // Parse the desired value for this property
-                    property.getValue(value).ifPresent(propertyValue ->
-                    {   // Add a new predicate to the list
-                        blockPredicates.put(key, propertyValue);
-                    });
+                Property<?> property = block == null ? null : block.getStateDefinition().getProperty(key);
+                if (block == null || property != null)
+                {   parseValue(value, property).ifPresent(propertyValue -> properties.put(key, propertyValue));
                 }
+            });
+            return new StateRequirement(properties);
+        }
+
+        private static Optional<?> parseValue(String value, @Nullable Property<?> property)
+        {
+            if (value.contains("|"))
+            {
+                List<String> values = Arrays.stream(value.split("\\|", -1)).map(String::trim).distinct().toList();
+                return values.stream().allMatch(val -> !val.isEmpty() && (property == null || property.getValue(val).isPresent())) ? Optional.of(values) : Optional.empty();
             }
-            return new StateRequirement(blockPredicates);
+            Matcher range = RANGE_PATTERN.matcher(value);
+            if (range.matches())
+            {
+                Integer min = range.group(1) == null ? null : Integer.valueOf(range.group(1));
+                Integer max = range.group(2) == null ? null : Integer.valueOf(range.group(2));
+                boolean isValid = (min == null ? max != null : max == null || min <= max)
+                               && (property == null || Stream.of(min, max).allMatch(limit -> limit == null || property.getPossibleValues().contains(limit)));
+                return isValid ? Optional.of(new IntegerBounds(min == null ? IntegerBounds.NONE.min() : min, max == null ? IntegerBounds.NONE.max() : max)) : Optional.empty();
+            }
+            return property == null ? Optional.of(value) : property.getValue(value);
+        }
+
+        /**
+         * @return The requirement for each property, as text. Lists and ranges that allow any value are left out.
+         */
+        public Map<String, String> toPredicates()
+        {
+            Map<String, String> predicates = new TreeMap<>();
+            properties.forEach((key, value) ->
+            {
+                String predicate = value instanceof IntegerBounds bounds ? formatRange(bounds)
+                                 : value instanceof List<?> list ? list.stream().map(StateRequirement::getValueName).collect(Collectors.joining("|"))
+                                 : getValueName(value);
+                if (!predicate.isEmpty()) predicates.put(key, predicate);
+            });
+            return predicates;
+        }
+
+        private static String formatRange(IntegerBounds bounds)
+        {
+            if (bounds.min() == bounds.max()) return String.valueOf(bounds.min());
+            String min = bounds.min() == IntegerBounds.NONE.min() ? "" : String.valueOf(bounds.min());
+            String max = bounds.max() == IntegerBounds.NONE.max() ? "" : String.valueOf(bounds.max());
+            return min.isEmpty() && max.isEmpty() ? "" : min + ":" + max;
         }
 
         @Override
