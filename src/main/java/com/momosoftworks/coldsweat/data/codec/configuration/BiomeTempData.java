@@ -3,21 +3,18 @@ package com.momosoftworks.coldsweat.data.codec.configuration;
 import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
-import com.momosoftworks.coldsweat.ColdSweat;
 import com.momosoftworks.coldsweat.api.util.Temperature;
 import com.momosoftworks.coldsweat.config.ConfigSettings;
 import com.momosoftworks.coldsweat.data.codec.impl.ConfigData;
 import com.momosoftworks.coldsweat.data.codec.util.ExtraCodecs;
 import com.momosoftworks.coldsweat.data.codec.util.NegatableList;
+import com.momosoftworks.coldsweat.data.codec.util.TomlCodec;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import com.momosoftworks.coldsweat.util.serialization.OptionalHolder;
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.biome.Biome;
 
-import javax.annotation.Nullable;
-import java.util.List;
 import java.util.Optional;
 
 public class BiomeTempData extends ConfigData
@@ -27,11 +24,12 @@ public class BiomeTempData extends ConfigData
     final double max;
     final Temperature.Units units;
     final Optional<Double> waterTemp;
+    final Optional<Double> freezingPoint;
     final boolean isOffset;
     final boolean isDisabled;
 
     public BiomeTempData(NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes, double min, double max,
-                         Temperature.Units units, Optional<Double> waterTemp, boolean isOffset, boolean isDisabled, NegatableList<String> requiredMods)
+                         Temperature.Units units, Optional<Double> waterTemp, Optional<Double> freezingPoint, boolean isOffset, boolean isDisabled, NegatableList<String> requiredMods)
     {
         super(requiredMods);
         this.biomes = biomes;
@@ -41,19 +39,20 @@ public class BiomeTempData extends ConfigData
         this.isOffset = isOffset;
         this.isDisabled = isDisabled;
         this.waterTemp = waterTemp;
+        this.freezingPoint = freezingPoint;
     }
 
     public BiomeTempData(NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes, double min, double max,
-                         Temperature.Units units, Optional<Double> waterTemp, boolean isOffset, boolean isDisabled)
+                         Temperature.Units units, Optional<Double> waterTemp, Optional<Double> freezingPoint, boolean isOffset, boolean isDisabled)
     {
-        this(biomes, min, max, units, waterTemp, isOffset, isDisabled, new NegatableList<>());
+        this(biomes, min, max, units, waterTemp, freezingPoint, isOffset, isDisabled, new NegatableList<>());
     }
 
-    public BiomeTempData(OptionalHolder<Biome> biome, double min, double max, Temperature.Units units, Optional<Double> waterTemp, boolean isOffset, boolean isDisabled)
-    {   this(new NegatableList<>(Either.right(biome)), min, max, units, waterTemp, isOffset, isDisabled);
+    public BiomeTempData(OptionalHolder<Biome> biome, double min, double max, Temperature.Units units, Optional<Double> waterTemp, Optional<Double> freezingPoint, boolean isOffset, boolean isDisabled)
+    {   this(new NegatableList<>(Either.right(biome)), min, max, units, waterTemp, freezingPoint, isOffset, isDisabled);
     }
 
-    public static final Codec<BiomeTempData> CODEC = createCodec(RecordCodecBuilder.mapCodec(instance -> instance.group(
+    public static final Codec<BiomeTempData> CODEC = createCodec(RecordCodecBuilder.create(instance -> instance.group(
             NegatableList.listCodec(ConfigHelper.tagOrHolderCodec(Registries.BIOME)).fieldOf("biomes").forGetter(BiomeTempData::biomes),
             Codec.mapEither(ExtraCodecs.DOUBLE.fieldOf("temperature"),
                             ExtraCodecs.DOUBLE.fieldOf("min_temp"))
@@ -65,9 +64,36 @@ public class BiomeTempData extends ConfigData
                  .forGetter(BiomeTempData::max),
             Temperature.Units.CODEC.optionalFieldOf("units", Temperature.Units.MC).forGetter(BiomeTempData::units),
             ExtraCodecs.DOUBLE.optionalFieldOf("water_temp").forGetter(BiomeTempData::waterTemp),
+            ExtraCodecs.DOUBLE.optionalFieldOf("freezing_point").forGetter(BiomeTempData::freezingPoint),
             Codec.BOOL.optionalFieldOf("is_offset", false).forGetter(BiomeTempData::isOffset),
             Codec.BOOL.optionalFieldOf("disable", false).forGetter(BiomeTempData::isDisabled)
     ).apply(instance, BiomeTempData::new)));
+
+    /**
+     * Format: {@code ["biome_id", lowTemp, highTemp, *units, *waterTemp, *freezingPoint]} or {@code ["biome_id", "disable"]}
+     */
+    public static Codec<BiomeTempData> tomlCodec(boolean isOffset)
+    {
+        return TomlCodec.create(instance -> instance.group(
+                TomlCodec.element(ConfigHelper.holderListCodec(Registries.BIOME), "biome_id").forGetter(BiomeTempData::biomes),
+                TomlCodec.element(Codec.either(ExtraCodecs.DOUBLE, Codec.STRING), "low_temp").forGetter(data -> data.isDisabled() ? Either.right("disable") : Either.left(data.min())),
+                TomlCodec.optionalElement(ExtraCodecs.DOUBLE, "high_temp").forGetter(data -> data.isDisabled() ? Optional.empty() : Optional.of(data.max())),
+                TomlCodec.optionalElement(Temperature.Units.CODEC, "units", Temperature.Units.MC).forGetter(BiomeTempData::units),
+                TomlCodec.optionalElement(ExtraCodecs.DOUBLE, "water_temp").forGetter(BiomeTempData::waterTemp),
+                TomlCodec.optionalElement(ExtraCodecs.DOUBLE, "freezing_point").forGetter(BiomeTempData::freezingPoint)
+        ).apply(instance, (biomes, low, high, units, waterTemp, freezingPoint) ->
+        {
+            if (low.right().isPresent())
+            {
+                if (!low.right().get().equals("disable"))
+                {   throw new IllegalArgumentException("Expected a number or \"disable\", got \"" + low.right().get() + "\"");
+                }
+                return new BiomeTempData(biomes, 0, 0, Temperature.Units.MC, Optional.empty(), Optional.empty(), isOffset, true);
+            }
+            double max = high.orElseThrow(() -> new IllegalArgumentException("Missing \"high_temp\""));
+            return new BiomeTempData(biomes, low.left().get(), max, units, waterTemp, freezingPoint, isOffset, false);
+        }));
+    }
 
     public NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes()
     {   return biomes;
@@ -84,6 +110,9 @@ public class BiomeTempData extends ConfigData
     public Optional<Double> waterTemp()
     {   return waterTemp;
     }
+    public Optional<Double> freezingPoint()
+    {   return freezingPoint;
+    }
     public boolean isOffset()
     {   return isOffset;
     }
@@ -98,39 +127,10 @@ public class BiomeTempData extends ConfigData
     {   return Temperature.convert(max, units, Temperature.Units.MC, !this.isOffset);
     }
     public Optional<Double> getWaterTemp()
-    {   return waterTemp.map(w -> Temperature.convert(w, units, Temperature.Units.MC, false));
+    {   return waterTemp.map(w -> Temperature.convert(w, units, Temperature.Units.MC, !this.isOffset));
     }
-
-    @Nullable
-    public static BiomeTempData fromToml(List<?> entry, boolean isOffset, RegistryAccess registryAccess)
-    {
-        if (!(entry.size() == 2 && entry.get(1) instanceof String || entry.size() >= 3))
-        {   ColdSweat.LOGGER.error("Error parsing biome config: not enough arguments");
-            return null;
-        }
-        NegatableList<Either<TagKey<Biome>, OptionalHolder<Biome>>> biomes = ConfigHelper.parseRegistryItems(Registries.BIOME, registryAccess, (String) entry.get(0));
-        if (biomes.isEmpty()) return null;
-
-        Temperature.Units units = Temperature.Units.MC;
-        double min = 0;
-        double max = 0;
-        Optional<Double> waterTemp = Optional.empty();
-        boolean isDisabled = false;
-        // Disabled
-        if (entry.get(1) instanceof String string && string.equals("disable"))
-        {   isDisabled = true;
-        }
-        // Normal
-        else
-        {
-            min = ((Number) entry.get(1)).doubleValue();
-            max = ((Number) entry.get(2)).doubleValue();
-            if (entry.size() >= 4) units = Temperature.Units.fromID(((String) entry.get(3)).toUpperCase());
-            if (entry.size() >= 5) waterTemp = Optional.of(((Number) entry.get(4)).doubleValue());
-        }
-        BiomeTempData result = new BiomeTempData(biomes, min, max, units, waterTemp, isOffset, isDisabled);
-        result.setConfigType(Type.TOML);
-        return result;
+    public Optional<Double> getFreezingPoint()
+    {   return freezingPoint.map(f -> Temperature.convert(f, units, Temperature.Units.MC, !this.isOffset));
     }
 
     @Override
@@ -149,6 +149,9 @@ public class BiomeTempData extends ConfigData
             && Double.compare(that.min, min) == 0
             && Double.compare(that.max, max) == 0
             && isOffset == that.isOffset
+            && isDisabled == that.isDisabled
+            && waterTemp.equals(that.waterTemp)
+            && freezingPoint.equals(that.freezingPoint)
             && biomes.equals(that.biomes)
             && units == that.units;
     }

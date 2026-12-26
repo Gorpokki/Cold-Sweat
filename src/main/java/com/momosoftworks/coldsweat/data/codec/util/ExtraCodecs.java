@@ -6,7 +6,9 @@ import com.google.common.collect.Multimap;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.datafixers.util.Unit;
 import com.mojang.serialization.*;
+import com.mojang.serialization.codecs.PrimitiveCodec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import com.momosoftworks.coldsweat.ColdSweat;
 import com.momosoftworks.coldsweat.util.serialization.RegistryHelper;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -24,7 +26,7 @@ import java.util.stream.Stream;
 public class ExtraCodecs
 {
     /**
-     * A more lenient Double codec that can take in Integer values without exploding
+     * A more lenient Double codec that can take in Integer values without failing
      */
     public static final Codec<Double> DOUBLE = new Codec<Number>()
     {
@@ -43,6 +45,91 @@ public class ExtraCodecs
         {   return "Double";
         }
     }.xmap(Number::doubleValue, n -> n);
+
+    /**
+     * A ResourceLocation that uses Cold Sweat's namespace by default
+     */
+    public static final Codec<ResourceLocation> COLD_SWEAT_LOCATION = Codec.STRING.comapFlatMap(
+            name -> ResourceLocation.read(name.contains(":") ? name : ColdSweat.MOD_ID + ":" + name),
+            id -> id.getNamespace().equals(ColdSweat.MOD_ID) ? id.getPath() : id.toString());
+
+    public static final Codec<ResourceLocation> NAMESPACED_ID = Codec.STRING.comapFlatMap(
+                    string -> string.contains(":")
+                              ? ResourceLocation.read(string)
+                              : DataResult.error(() -> "ID is missing namespace: " + string),
+                    ResourceLocation::toString);
+
+    /**
+     * Like {@link Codec#optionalFieldOf(String, Object)}, but fails if the field is present but invalid, instead of using the default.
+     */
+    public static <A> MapCodec<A> strictOptionalField(Codec<A> codec, String name, A defaultValue)
+    {
+        return new MapCodec<>()
+        {
+            @Override
+            public <T> DataResult<A> decode(DynamicOps<T> ops, MapLike<T> input)
+            {
+                T value = input.get(name);
+                if (value == null)
+                {   return DataResult.success(defaultValue);
+                }
+                DataResult<A> result = codec.parse(ops, value);
+                // Discard the partial result, so callers can't load a half-decoded value
+                return result.error().<DataResult<A>>map(error -> DataResult.error(() -> "Invalid \"" + name + "\": " + error.message()))
+                             .orElse(result);
+            }
+
+            @Override
+            public <T> RecordBuilder<T> encode(A input, DynamicOps<T> ops, RecordBuilder<T> prefix)
+            {   return Objects.equals(input, defaultValue) ? prefix : prefix.add(name, codec.encodeStart(ops, input));
+            }
+
+            @Override
+            public <T> Stream<T> keys(DynamicOps<T> ops)
+            {   return Stream.of(ops.createString(name));
+            }
+
+            @Override
+            public String toString()
+            {   return "StrictOptionalField[" + name + ": " + codec + "]";
+            }
+        };
+    }
+
+    /**
+     * Like {@link Codec#orElse}, but logs the error, which DFU discards.
+     */
+    public static <A> Codec<A> orElseLogged(Codec<A> codec, String name, A defaultValue)
+    {
+        return Codec.of(codec, new Decoder<>()
+        {
+            @Override
+            public <T> DataResult<Pair<A, T>> decode(DynamicOps<T> ops, T input)
+            {
+                DataResult<Pair<A, T>> result = codec.decode(ops, input);
+                if (result.error().isEmpty()) return result;
+                ColdSweat.LOGGER.error("Skipping invalid {}: {}", name, result.error().get().message());
+                return DataResult.success(Pair.of(defaultValue, input));
+            }
+        });
+    }
+
+    /**
+     * A boolean that can't be read from other types. {@link Codec#BOOL} also accepts numbers.
+     */
+    public static final Codec<Boolean> STRICT_BOOL = new PrimitiveCodec<>()
+    {
+        @Override
+        public <T> DataResult<Boolean> read(DynamicOps<T> ops, T input)
+        {   return ops.getBooleanValue(input).flatMap(value -> ops.createBoolean(value).equals(input) ? DataResult.success(value)
+                                                             : DataResult.error(() -> "Not a boolean: " + input));
+        }
+
+        @Override
+        public <T> T write(DynamicOps<T> ops, Boolean value)
+        {   return ops.createBoolean(value);
+        }
+    };
 
     public static Codec<Object> anyOf(Codec<?>... codecs)
     {
@@ -85,6 +172,30 @@ public class ExtraCodecs
                 firstCodec.fieldOf("first").forGetter(Pair::getFirst),
                 secondCodec.fieldOf("second").forGetter(Pair::getSecond)
         ).apply(instance, Pair::of));
+    }
+
+    /**
+     * A list that can also be written as a single element.<br>
+     * Errors in the element are reported, unlike {@link Codec#either}, which would only report that it isn't a list.
+     */
+    public static <T> Codec<List<T>> singleOrList(Codec<T> codec)
+    {
+        Codec<List<T>> listCodec = codec.listOf();
+        return new Codec<>()
+        {
+            @Override
+            public <O> DataResult<Pair<List<T>, O>> decode(DynamicOps<O> ops, O input)
+            {
+                return ops.getStream(input).result().isPresent()
+                       ? listCodec.decode(ops, input)
+                       : codec.decode(ops, input).map(pair -> pair.mapFirst(List::of));
+            }
+
+            @Override
+            public <O> DataResult<O> encode(List<T> input, DynamicOps<O> ops, O prefix)
+            {   return input.size() == 1 ? codec.encode(input.get(0), ops, prefix) : listCodec.encode(input, ops, prefix);
+            }
+        };
     }
 
     public static <A> Codec<Set<A>> setOf(Codec<A> elementCodec)

@@ -3,25 +3,20 @@ package com.momosoftworks.coldsweat.data.codec.configuration;
 import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
-import com.momosoftworks.coldsweat.ColdSweat;
 import com.momosoftworks.coldsweat.data.codec.impl.ConfigData;
 import com.momosoftworks.coldsweat.data.codec.impl.RequirementHolder;
 import com.momosoftworks.coldsweat.data.codec.requirement.EntityRequirement;
 import com.momosoftworks.coldsweat.data.codec.requirement.ItemComponentsRequirement;
 import com.momosoftworks.coldsweat.data.codec.requirement.ItemRequirement;
 import com.momosoftworks.coldsweat.data.codec.util.NegatableList;
+import com.momosoftworks.coldsweat.data.codec.util.TomlCodec;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
-import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import org.jetbrains.annotations.Nullable;
 
-import java.util.List;
 
 public class DryingItemData extends ConfigData implements RequirementHolder
 {
@@ -45,12 +40,28 @@ public class DryingItemData extends ConfigData implements RequirementHolder
         this(item, result, entity, sound, new NegatableList<>(BuiltInRegistries.ITEM.getKey(result.getItem()).getNamespace()));
     }
 
-    public static final Codec<DryingItemData> CODEC = createCodec(RecordCodecBuilder.mapCodec(builder -> builder.group(
+    /**
+     * Accepts the ID of a registered sound, or a sound object
+     */
+    private static final Codec<SoundEvent> SOUND_CODEC = Codec.either(BuiltInRegistries.SOUND_EVENT.byNameCodec(), SoundEvent.DIRECT_CODEC)
+                                                              .xmap(either -> either.map(sound -> sound, sound -> sound),
+                                                                    sound -> BuiltInRegistries.SOUND_EVENT.containsValue(sound) ? Either.left(sound) : Either.right(sound));
+
+    public static final Codec<DryingItemData> CODEC = createCodec(RecordCodecBuilder.create(builder -> builder.group(
             NegatableList.codec(ItemRequirement.CODEC).fieldOf("item").forGetter(data -> data.item),
             ItemStack.CODEC.optionalFieldOf("result", ItemStack.EMPTY).forGetter(data -> data.result),
             NegatableList.codec(EntityRequirement.getCodec()).optionalFieldOf("entity", new NegatableList<>()).forGetter(data -> data.entity),
-            SoundEvent.DIRECT_CODEC.optionalFieldOf("sound", SoundEvents.WET_GRASS_STEP).forGetter(data -> data.sound)
+            SOUND_CODEC.optionalFieldOf("sound", SoundEvents.WET_GRASS_STEP).forGetter(data -> data.sound)
     ).apply(builder, DryingItemData::new)));
+
+    /**
+     * Format: {@code ["item_id", "turns_into", *"sound"]}
+     */
+    public static final Codec<DryingItemData> TOML_CODEC = TomlCodec.create(instance -> instance.group(
+            TomlCodec.element(ConfigHelper.ITEM_LIST_CODEC, "item_id").forGetter(data -> data.item().merge(ItemRequirement::items)),
+            TomlCodec.element(BuiltInRegistries.ITEM.byNameCodec(), "turns_into").forGetter(data -> data.result.getItem()),
+            TomlCodec.optionalElement(BuiltInRegistries.SOUND_EVENT.byNameCodec(), "sound", SoundEvents.WET_GRASS_STEP).forGetter(DryingItemData::sound)
+    ).apply(instance, (items, result, sound) -> new DryingItemData(new NegatableList<>(new ItemRequirement(items, ItemComponentsRequirement.NONE)), new ItemStack(result), new NegatableList<>(), sound)));
 
     public NegatableList<ItemRequirement> item()
     {   return item;
@@ -65,28 +76,6 @@ public class DryingItemData extends ConfigData implements RequirementHolder
     {   return sound;
     }
 
-    @Nullable
-    public static DryingItemData fromToml(List<?> entry)
-    {
-        if (entry.size() < 2)
-        {   ColdSweat.LOGGER.error("Error parsing drying item config: not enough arguments");
-            return null;
-        }
-        NegatableList<Either<TagKey<Item>, Item>> items = ConfigHelper.getItems((String) entry.get(0));
-        if (items.isEmpty()) return null;
-        Item useResult = BuiltInRegistries.ITEM.get(ResourceLocation.parse((String) entry.get(1)));
-        if (useResult == null) return null;
-
-        ResourceLocation sound = entry.size() > 2
-                                 ? ResourceLocation.parse((String) entry.get(2))
-                                 : ResourceLocation.parse("minecraft:block.wet_grass.step");
-        ItemRequirement input = new ItemRequirement(items, new ItemComponentsRequirement());
-
-        DryingItemData result = new DryingItemData(new NegatableList<>(input), new ItemStack(useResult), new NegatableList<>(), BuiltInRegistries.SOUND_EVENT.get(sound));
-        result.setConfigType(Type.TOML);
-        return result;
-    }
-
     @Override
     public boolean test(Entity entity)
     {   return this.entity.test(req -> req.test(entity));
@@ -98,7 +87,7 @@ public class DryingItemData extends ConfigData implements RequirementHolder
     }
 
     @Override
-    public Codec<? extends ConfigData> getCodec()
+    public Codec<DryingItemData> getCodec()
     {   return CODEC;
     }
 }

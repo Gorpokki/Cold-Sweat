@@ -1,11 +1,11 @@
 package com.momosoftworks.coldsweat.compat.kubejs.event.builder;
 
 import com.momosoftworks.coldsweat.ColdSweat;
-import com.momosoftworks.coldsweat.api.insulation.AdaptiveInsulation;
+import com.momosoftworks.coldsweat.api.insulation.ConfiguredInsulation;
 import com.momosoftworks.coldsweat.api.insulation.Insulation;
-import com.momosoftworks.coldsweat.api.insulation.StaticInsulation;
 import com.momosoftworks.coldsweat.api.registry.TempModifierRegistry;
 import com.momosoftworks.coldsweat.compat.kubejs.util.KubeHelper;
+import com.momosoftworks.coldsweat.config.legacy.LegacyInsulation;
 import com.momosoftworks.coldsweat.data.codec.configuration.InsulatorData;
 import com.momosoftworks.coldsweat.data.codec.impl.ConfigData;
 import com.momosoftworks.coldsweat.data.codec.requirement.EntityRequirement;
@@ -17,6 +17,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import com.momosoftworks.coldsweat.data.codec.util.ValueGetter;
 import com.momosoftworks.coldsweat.util.serialization.ConfigHelper;
 import com.momosoftworks.coldsweat.util.serialization.RegistryHelper;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
@@ -30,13 +31,15 @@ import java.util.function.Predicate;
 
 public class InsulatorBuilderJS
 {
-    public List<Insulation> insulation = new ArrayList<>();
+    public List<ConfiguredInsulation> insulation = new ArrayList<>();
+    public List<ConfiguredInsulation> legacyInsulation = new ArrayList<>();
+    public Integer slots = null;
     public Insulation.Slot slot = null;
     public NegatableList<ItemRequirement> itemPredicate = new NegatableList<>();
     public NegatableList<EntityRequirement> entityPredicate = new NegatableList<>();
     public AttributeModifierMap attributes = new AttributeModifierMap();
     public Map<ResourceLocation, Double> immuneTempModifiers = new HashMap<>();
-    public ValueGetter<Boolean> fillSlots = ValueGetter.constant(true);
+    public boolean fillSlots = true;
     public ValueGetter<Boolean> hideIfUnmet = ValueGetter.constant(false);
     public String hintKey = null;
     public String hintText = null;
@@ -56,15 +59,56 @@ public class InsulatorBuilderJS
         return this;
     }
 
-    public InsulatorBuilderJS insulation(double cold, double heat)
+    public InsulatorBuilderJS insulation(String type, double amount)
     {
-        this.insulation.add(new StaticInsulation(cold, heat));
+        // Rhino may resolve the deprecated insulation(cold, heat) to this overload, passing the cold value as a string
+        Double legacyCold = parseLegacyNumber(type);
+        if (legacyCold != null)
+        {   return this.insulation(legacyCold.doubleValue(), amount);
+        }
+        this.insulation.add(new ConfiguredInsulation(ResourceLocation.parse(type), amount));
         return this;
     }
 
+    private static Double parseLegacyNumber(String type)
+    {
+        try
+        {   return Double.parseDouble(type);
+        }
+        catch (NumberFormatException | NullPointerException e)
+        {   return null;
+        }
+    }
+
+    public InsulatorBuilderJS insulation(String type, double amount, CompoundTag nbt)
+    {
+        this.insulation.add(new ConfiguredInsulation(ResourceLocation.parse(type), amount, nbt == null ? new CompoundTag() : nbt));
+        return this;
+    }
+
+    public InsulatorBuilderJS slots(int slots)
+    {
+        this.slots = slots;
+        return this;
+    }
+
+    /**
+     * @deprecated Use {@link #insulation(String, double)} with an insulation type instead.
+     */
+    @Deprecated
+    public InsulatorBuilderJS insulation(double cold, double heat)
+    {
+        this.legacyInsulation.addAll(new LegacyInsulation.Static(cold, heat).toInsulation());
+        return this;
+    }
+
+    /**
+     * @deprecated Use {@link #insulation(String, double, CompoundTag)} with the {@code cold_sweat:adaptive} type instead.
+     */
+    @Deprecated
     public InsulatorBuilderJS adaptiveInsulation(double insulation, double speed)
     {
-        this.insulation.add(new AdaptiveInsulation(insulation, speed));
+        this.legacyInsulation.addAll(new LegacyInsulation.Adaptive(insulation, speed).toInsulation());
         return this;
     }
 
@@ -108,13 +152,12 @@ public class InsulatorBuilderJS
         return this;
     }
 
-    public InsulatorBuilderJS fillSlots(Function<Map<String, Object>, Boolean> function)
-    {
-        this.fillSlots = ValueGetter.of(function);
-        return this;
-    }
+    /**
+     * @deprecated Use {@link #slots(int)} instead.
+     */
+    @Deprecated
     public InsulatorBuilderJS fillSlots(boolean multiSlot)
-    {   this.fillSlots = ValueGetter.constant(multiSlot);
+    {   this.fillSlots = multiSlot;
         return this;
     }
 
@@ -145,8 +188,23 @@ public class InsulatorBuilderJS
         Optional<InsulatorData.HintText> hint = hintKey != null || hintText != null
                                                 ? Optional.of(new InsulatorData.HintText(Optional.ofNullable(hintKey), Optional.ofNullable(hintText)))
                                                 : Optional.empty();
-        InsulatorData data = new InsulatorData(this.itemPredicate, this.slot, this.insulation, this.entityPredicate,
-                                               this.attributes, this.immuneTempModifiers, this.fillSlots, this.hideIfUnmet, hint);
+        List<ConfiguredInsulation> entries = new ArrayList<>(this.insulation);
+        List<ConfiguredInsulation> effects = LegacyInsulation.fromEffects(this.attributes, this.immuneTempModifiers);
+        Optional<Integer> slotCount = Optional.ofNullable(this.slots);
+        if (this.slots == null)
+        {
+            if (!this.legacyInsulation.isEmpty() || !this.fillSlots)
+            {   slotCount = Optional.of(LegacyInsulation.getSlots(this.legacyInsulation, this.fillSlots, this.slot));
+            }
+            // Attributes and immunities don't occupy slots
+            else if (!effects.isEmpty())
+            {   slotCount = Optional.of(InsulatorData.getDefaultSlots(entries, this.slot));
+            }
+        }
+        entries.addAll(this.legacyInsulation);
+        entries.addAll(effects);
+        InsulatorData data = new InsulatorData(this.itemPredicate, this.slot, slotCount, entries,
+                                               this.entityPredicate, this.hideIfUnmet, hint);
         data.setConfigType(ConfigData.Type.KUBEJS);
         return data;
     }

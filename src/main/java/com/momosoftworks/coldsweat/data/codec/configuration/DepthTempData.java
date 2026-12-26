@@ -47,7 +47,7 @@ public class DepthTempData extends ConfigData
         this(temperatures, dimensions, new NegatableList<>());
     }
 
-    public static final Codec<DepthTempData> CODEC = createCodec(RecordCodecBuilder.mapCodec(instance -> instance.group(
+    public static final Codec<DepthTempData> CODEC = createCodec(RecordCodecBuilder.create(instance -> instance.group(
             TempRegion.CODEC.listOf().fieldOf("regions").forGetter(DepthTempData::temperatures),
             NegatableList.listCodec(ConfigHelper.tagOrHolderCodec(Registries.DIMENSION_TYPE)).fieldOf("dimensions").forGetter(DepthTempData::dimensions)
     ).apply(instance, DepthTempData::new)));
@@ -208,7 +208,7 @@ public class DepthTempData extends ConfigData
                 })),
                 ExtraCodecs.DOUBLE.xmap(d -> new TempContainer(d, ContainerType.STATIC, 1.0), TempContainer::temperature)
             )
-            .xmap(either -> either.map(c -> c, c -> c), container -> container.type == ContainerType.STATIC
+            .xmap(either -> either.map(c -> c, c -> c), container -> container.type == ContainerType.STATIC && container.strength == 1
                                                                      ? Either.right(container) : Either.left(container));
 
             @Override

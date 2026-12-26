@@ -2,7 +2,8 @@ package com.momosoftworks.coldsweat.util;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.momosoftworks.coldsweat.client.event.HearthDebugRenderer;
-import com.momosoftworks.coldsweat.client.gui.config.pages.ConfigPageOne;
+import com.momosoftworks.coldsweat.client.gui.config.ConfigScreen;
+import com.momosoftworks.coldsweat.client.gui.config.editor.AbstractConfigListPage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -20,6 +21,7 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 
+import javax.annotation.Nullable;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 
@@ -46,7 +48,14 @@ public class ClientOnlyHelper
     }
 
     public static void openConfigScreen()
-    {   Minecraft.getInstance().setScreen(new ConfigPageOne(Minecraft.getInstance().screen));
+    {   ConfigScreen.open(Minecraft.getInstance().screen);
+    }
+
+    public static void updateConfigEntries(@Nullable String error)
+    {
+        if (Minecraft.getInstance().screen instanceof AbstractConfigListPage<?, ?> page)
+        {   page.onEntriesReceived(error);
+        }
     }
 
     public static Player getClientPlayer()

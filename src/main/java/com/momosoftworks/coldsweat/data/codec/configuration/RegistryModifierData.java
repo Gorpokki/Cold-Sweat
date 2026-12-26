@@ -44,13 +44,13 @@ public class RegistryModifierData<T extends ConfigData> extends ConfigData
     private static final Codec<List<ConfigData.Type>> CONFIG_TYPE_CODEC = Codec.either(ConfigData.Type.CODEC, ConfigData.Type.CODEC.listOf())
                                                                           .xmap(either -> either.map(List::of, r -> r), Either::right);
 
-    public static final Codec<RegistryModifierData<?>> CODEC = RecordCodecBuilder.create(instance -> instance.group(
+    public static final Codec<RegistryModifierData<?>> CODEC = createCodec(RecordCodecBuilder.create(instance -> instance.group(
             ResourceLocation.CODEC.xmap(s -> (ResourceKey)ModRegistries.getRegistryKey(s), key -> key.location()).fieldOf("registry").forGetter(data -> data.registry()),
             CONFIG_TYPE_CODEC.optionalFieldOf("config_type", List.of()).forGetter(RegistryModifierData::configTypes),
             NegatableList.listCodec(NbtRequirement.CODEC).optionalFieldOf("matches", new NegatableList<>()).forGetter(RegistryModifierData::matches),
             ResourceLocation.CODEC.listOf().optionalFieldOf("entries", List.of()).forGetter(RegistryModifierData::entries),
             Operation.CODEC.listOf().optionalFieldOf("operations", List.of()).forGetter(data -> data.operations)
-    ).apply(instance, RegistryModifierData::new));
+    ).apply(instance, RegistryModifierData::new)));
 
     public ResourceKey<Registry<T>> registry()
     {   return registry;
@@ -115,7 +115,7 @@ public class RegistryModifierData<T extends ConfigData> extends ConfigData
     }
 
     @Override
-    public Codec<? extends ConfigData> getCodec()
+    public Codec<RegistryModifierData<?>> getCodec()
     {   return CODEC;
     }
 
@@ -208,7 +208,7 @@ public class RegistryModifierData<T extends ConfigData> extends ConfigData
                     else if (originalValue instanceof ListTag originalList && toMergeValue instanceof ListTag toMergeList)
                     {   merged.put(key, mergeLists(originalList, toMergeList));
                     }
-                    else if (originalValue instanceof NumericTag originalNumber && toMergeValue instanceof StringTag operation && operation.getAsString().length() > 2)
+                    else if (originalValue instanceof NumericTag originalNumber && toMergeValue instanceof StringTag operation && operation.getAsString().matches("[+\\-*/^%]=.+"))
                     {
                         double operand = Double.parseDouble(operation.getAsString().substring(2));
                         double numberValue = originalNumber.getAsDouble();
@@ -220,7 +220,6 @@ public class RegistryModifierData<T extends ConfigData> extends ConfigData
                             case "/=" -> numberValue /= operand;
                             case "^=" -> numberValue = Math.pow(numberValue, operand);
                             case "%=" -> numberValue %= operand;
-                            default  -> merged.put(key, toMergeValue);
                         }
                         switch (originalNumber)
                         {
@@ -232,6 +231,9 @@ public class RegistryModifierData<T extends ConfigData> extends ConfigData
                             case DoubleTag doubleTag -> merged.putDouble(key, numberValue);
                             default -> {}
                         }
+                    }
+                    else
+                    {   merged.put(key, toMergeValue);
                     }
                 }
                 else
